@@ -3,11 +3,12 @@
   "name": "MS Smart Home Integration",
   "codeowners": ["@Dostified"],
   "config_flow": true,
-  "dependencies": ["network", "stream"],
+  "after_dependencies": ["automation", "config", "frontend", "homekit", "lovelace", "zeroconf"],
+  "dependencies": ["http", "network", "stream"],
   "documentation": "https://github.com/Dostified/MS-Smart-Home-Integration",
   "iot_class": "mixed_push",
   "issue_tracker": "https://github.com/Dostified/MS-Smart-Home-Integration/issues",
   "requirements": ["cryptography>=41.0.0", "paho-mqtt>=1.6.1"],
-  "version": "1.7.3",
+  "version": "1.8.0",
   "zeroconf": ["_msipcam._tcp.local."]
 }
