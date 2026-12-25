@@ -9,6 +9,6 @@
   "iot_class": "mixed_push",
   "issue_tracker": "https://github.com/Dostified/MS-Smart-Home-Integration/issues",
   "requirements": ["cryptography>=41.0.0", "paho-mqtt>=1.6.1", "alexapy>=1.29.0"],
-  "version": "1.9.6",
+  "version": "1.9.7",
   "zeroconf": ["_msipcam._tcp.local."]
 }
