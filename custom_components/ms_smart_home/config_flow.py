@@ -1394,10 +1394,10 @@ class MsSmartHomeConfigFlow(SyncSetupSteps, config_entries.ConfigFlow, domain=DO
     # ------------------------------------------------------------------ 13. Xiaomi Home (Mi Home / MIoT)
 
     async def async_step_xiaomi_home(self, user_input: dict[str, Any] | None = None):
-        """Show Xiaomi sign-in methods: Browser OAuth, Paste Redirect URL, QR Code, or ID/Password."""
+        """Show Xiaomi sign-in methods: QR Code (instant, no redirect), Browser OAuth, Paste URL, or ID/Password."""
         return self.async_show_menu(
             step_id="xiaomi_home",
-            menu_options=["xiaomi_browser_start", "xiaomi_browser_paste", "xiaomi_qr", "xiaomi_password", "xiaomi_token"],
+            menu_options=["xiaomi_qr", "xiaomi_browser_start", "xiaomi_browser_paste", "xiaomi_password", "xiaomi_token"],
         )
 
     async def async_step_xiaomi_browser_start(self, user_input: dict[str, Any] | None = None):
