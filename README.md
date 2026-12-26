@@ -23,6 +23,7 @@
 
 ## Release Notes / Changelog
 
+- **v1.9.14** — Added **Voice Recording (`🎤 Record` + preview)**, **Search (`🔍`)**, and explicit **`➤ Send` buttons** to **every** Amazon Alexa & Fire TV input field: **`Announcement / Notification`** (Record + Send), **`Play Music / Search Song`** (Search + Speak + Send), **`Launch App`** (App Search + Open), and **`Voice Command`** (Speak + Send) — as both native HA buttons on the device Controls card AND an inline action bar + optional **`custom:ms-alexa-announce-card`** dashboard card
 - **v1.9.13** — Simplified **Amazon Alexa & Fire TV** sign-in to 2 reliable options (**Email + Password + 52-char 2FA Key** with full OAuth PKCE + TOTP + auto-renewing refresh token, and **Cookie-Editor JSON / Header / `/ap/maplanding` URL** verified directly against `alexa.<region>/api/bootstrap` & `devices-v2/device`); removed browser proxy option; fixed false *"Invalid credentials"* error banner so exact Amazon/cookie errors display clearly; added `reauth` support for expired entries
 - **v1.9.11** — Fixed premature `maplanding` detection on Amazon email step + LAN sign-in tip
 - **v1.9.10** — Forced IPv4, disabled HTTP/2, added connection retries & longer timeouts in `AlexaProxy`
