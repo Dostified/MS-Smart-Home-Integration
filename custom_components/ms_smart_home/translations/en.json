@@ -253,6 +253,13 @@
         "title": "Sign in to Xiaomi",
         "description": "Complete sign-in on the official Xiaomi page. You will be returned to Home Assistant automatically."
       },
+      "xiaomi_browser_auth": {
+        "title": "Xiaomi Official Browser Sign-In",
+        "description": "1. **[👉 Click Here to Open Official Xiaomi Sign-In Page]({auth_url})** *(opens in a new tab)*\n2. Sign in with your Xiaomi account.\n3. Because Xiaomi only allows `http://homeassistant.local:8123` as the redirect address, if your browser lands on `http://homeassistant.local:8123/api/webhook/...?code=...` (site can't be reached), **copy that entire URL** from the browser address bar, paste it below, and click **Submit**! *(If it already said Xiaomi Connected, leave the box empty and click Submit.)*\n\n{error_detail}",
+        "data": {
+          "redirect_url": "Paste redirected URL containing ?code=... (or leave empty if auto-connected)"
+        }
+      },
       "xiaomi_browser_paste": {
         "title": "Finish Xiaomi Browser Sign-In",
         "description": "Because Xiaomi only allows `http://homeassistant.local:8123` as the redirect URL, if your browser could not reach that page, simply copy the **entire URL** from the browser address bar (starting with `http://homeassistant.local:8123/api/webhook/...?code=...`) and paste it below.\n\n{error_detail}",
