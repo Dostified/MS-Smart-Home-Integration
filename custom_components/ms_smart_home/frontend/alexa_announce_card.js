@@ -1,17 +1,20 @@
-/* MS Smart Home — Unified Inline Alexa & Fire TV Input Controls (v1.9.16)
+/* MS Smart Home — Unified Inline Alexa & Fire TV Input Controls (v1.9.18)
  *
- * Replaces each Alexa / Fire TV text row visually inside Home Assistant's Controls card
- * with the approved unified single-row input box (keeping the original row hidden for HA sync):
- *   - Announcement / Notification : [ icon ] [ Type message...     | 🎤 | ➤ ]  (+ 2-mode recorder drawer on mic tap)
- *   - Play Music / Search Song    : [ icon ] [ Song, artist...   | Provider ▼ | 🔍 ]
- *   - Voice Command               : [ icon ] [ Turn off light... | 🎤 | ➤ ]
- *   - Launch App (Fire TV)        : [ icon ] [ YouTube, Netflix  | ➤ ]
- * Leaves Drop-In Call, Player, Mute, Volume, Volume Down, and Volume Up completely untouched.
- * Also registers <ms-alexa-announce-card> (custom:ms-alexa-announce-card) for dashboards.
+ * Fixes:
+ *  - Fixed silent HierarchyRequestError when root === document (append <style> to document.head)
+ *  - Checks both .config and ._config, plus ha-textfield/ha-input label attributes & nested shadow DOM
+ *  - Replaces each Alexa / Fire TV text row visually with the approved single-row input box:
+ *      Announcement / Notification : [ icon ] [ Type message...     | 🎤 | ➤ ]  (+ 2-mode recorder)
+ *      Play Music / Search Song    : [ icon ] [ Song, artist...   | Provider ▼ | 🔍 ]
+ *      Voice Command               : [ icon ] [ Turn off light... | 🎤 | ➤ ]
+ *      Launch App (Fire TV)        : [ icon ] [ YouTube, Netflix  | ➤ ]
+ *  - Leaves ALL other controls & sensors completely untouched (DND, Repeat, Shuffle, Mute,
+ *    Volume, Alarms, Reminders, Timers, Amazon Kids, Restart, Temperature, Drop-In Call, Player).
  */
 (() => {
-  if (window.__msAlexaUnifiedV1916) return;
-  window.__msAlexaUnifiedV1916 = true;
+  const VERSION = "1.9.18";
+  if (window.__msAlexaUnifiedVersion === VERSION) return;
+  window.__msAlexaUnifiedVersion = VERSION;
 
   const DEFAULT_PROVIDERS = [
     { id: "", label: "Alexa Default" },
@@ -27,7 +30,8 @@
   const STYLE = `
     .ms-ax-row {
       display: flex; align-items: flex-start; gap: 16px;
-      margin: 8px 0; font-family: var(--paper-font-body1_-_font-family, system-ui, sans-serif);
+      margin: 8px 0; width: 100%; box-sizing: border-box;
+      font-family: var(--paper-font-body1_-_font-family, system-ui, sans-serif);
     }
     .ms-ax-lead {
       width: 24px; height: 48px; display: flex; align-items: center; justify-content: center;
@@ -329,7 +333,6 @@
     return { startClip, startStt, stop, clearAudio, getMode: () => activeMode };
   }
 
-  // Builds the EXACT approved unified single-row input box
   function buildUnifiedRow({ field, initialValue = "", getDevice }) {
     const meta = META[field];
     const row = document.createElement("div");
@@ -368,7 +371,6 @@
       status.textContent = msg;
     };
 
-    // Music provider selector inside the Play Music input box
     let provSelect = null;
     if (meta.search) {
       provSelect = document.createElement("select");
@@ -395,7 +397,6 @@
       });
     }
 
-    // 2-mode recorder drawer (only opens when Mic is tapped)
     const drawer = document.createElement("div");
     drawer.className = "ms-ax-drawer";
     drawer.style.display = "none";
@@ -560,12 +561,63 @@
     }
   }
 
-  function ensureStyleIn(root) {
-    if (!root || !root.querySelector || root.querySelector("style[data-ms-ax-style='1916']")) return;
-    const st = document.createElement("style");
-    st.setAttribute("data-ms-ax-style", "1916");
-    st.textContent = STYLE;
-    root.appendChild(st);
+  // SAFE style injector — fixes HierarchyRequestError when getRootNode() returns `document`!
+  function ensureStyleIn(node) {
+    try {
+      const root = node && typeof node.getRootNode === "function" ? node.getRootNode() : document;
+      const target = root === document ? (document.head || document.documentElement) : root;
+      if (!target || !target.querySelector) return;
+      if (target.querySelector(`style[data-ms-ax-style="${VERSION}"]`)) return;
+      const st = document.createElement("style");
+      st.setAttribute("data-ms-ax-style", VERSION);
+      st.textContent = STYLE;
+      target.appendChild(st);
+    } catch (err) {
+      console.warn("[MS-Alexa] style inject warning:", err);
+    }
+  }
+
+  function collectTextHints(el) {
+    const parts = [];
+    const cfg = el.config || el._config || null;
+    const entityId = String((cfg && cfg.entity) || "").toLowerCase();
+    const hass = el.hass || getHass();
+    const stateObj = hass && entityId && hass.states ? hass.states[entityId] : null;
+    if (entityId) parts.push(entityId);
+    if (stateObj && stateObj.attributes && stateObj.attributes.friendly_name) {
+      parts.push(String(stateObj.attributes.friendly_name));
+    }
+    const checkAttrs = (n) => {
+      if (!n || !n.getAttribute) return;
+      for (const attr of ("label", "title", "aria-label", "placeholder", "name")) {
+        const v = n.getAttribute(attr);
+        if (v) parts.push(v);
+      }
+    };
+    checkAttrs(el);
+    walkShadow(el, (sub) => {
+      if (sub === el) return;
+      if (sub.querySelectorAll) {
+        for (const child of sub.querySelectorAll("ha-textfield, ha-input, input, label, span, div.label")) {
+          checkAttrs(child);
+        }
+      }
+      if (sub.textContent && sub.textContent.length < 180) parts.push(sub.textContent);
+    });
+    return {
+      combined: parts.join(" ").toLowerCase(),
+      fname: String((stateObj && stateObj.attributes && stateObj.attributes.friendly_name) || "").toLowerCase(),
+      stateObj,
+      entityId,
+    };
+  }
+
+  function detectField(combined) {
+    if (combined.includes("announcement")) return "announce";
+    if (combined.includes("play_music") || combined.includes("play music") || combined.includes("search song")) return "play_music";
+    if (combined.includes("voice_command") || combined.includes("voice command")) return "voice_command";
+    if (combined.includes("launch_app") || combined.includes("launch app")) return "launch_app";
+    return "";
   }
 
   function findDeviceNameFromPage() {
@@ -582,40 +634,35 @@
     return name;
   }
 
-  function detectField(fname, label, entityId) {
-    const hay = `${fname} ${label} ${entityId}`;
-    if (hay.includes("announcement")) return "announce";
-    if (hay.includes("play_music") || hay.includes("play music") || hay.includes("search song")) return "play_music";
-    if (hay.includes("voice_command") || hay.includes("voice command")) return "voice_command";
-    if (hay.includes("launch_app") || hay.includes("launch app")) return "launch_app";
-    return "";
-  }
-
   function enhanceDeviceRows() {
     try {
       walkShadow(document, (root) => {
         if (!root.querySelectorAll) return;
         for (const textRow of root.querySelectorAll("hui-text-entity-row")) {
-          if (textRow.getAttribute("data-ms-ax-done") === "1916") continue;
-          const label = ((textRow.shadowRoot && textRow.shadowRoot.textContent) || textRow.textContent || "").toLowerCase();
-          const stateObj = textRow.hass && textRow.config && textRow.config.entity ? textRow.hass.states[textRow.config.entity] : null;
-          const fname = ((stateObj && stateObj.attributes && stateObj.attributes.friendly_name) || "").toLowerCase();
-          const entityId = ((textRow.config && textRow.config.entity) || "").toLowerCase();
-          const field = detectField(fname, label, entityId);
-          if (!field || !textRow.parentNode) continue;
+          if (textRow.getAttribute("data-ms-ax-done") === VERSION) continue;
+          if (!textRow.parentNode) continue;
 
-          textRow.setAttribute("data-ms-ax-done", "1916");
-          // Hide the plain HA text row and place our approved unified single-row box right in its exact slot
+          const hints = collectTextHints(textRow);
+          const field = detectField(hints.combined);
+          if (!field) continue;
+
+          textRow.setAttribute("data-ms-ax-done", VERSION);
+          ensureStyleIn(textRow.parentNode);
+
+          // Remove any stale replacement from earlier version
+          const prev = textRow.previousElementSibling;
+          if (prev && prev.getAttribute && prev.getAttribute("data-ms-ax-unified") === field) {
+            prev.remove();
+          }
+
           textRow.style.setProperty("display", "none", "important");
-          ensureStyleIn(textRow.parentNode.getRootNode ? textRow.parentNode.getRootNode() : textRow.parentNode);
-
           const unified = buildUnifiedRow({
             field,
-            initialValue: stateObj ? stateObj.state : "",
+            initialValue: hints.stateObj ? hints.stateObj.state : "",
             getDevice: async () => {
               const { devices } = await loadMeta(true);
               if (!devices.length) return null;
-              const cleanFn = fname
+              const cleanFn = hints.fname
                 .replace("announcement / notification", "")
                 .replace("play music / search song", "")
                 .replace("voice command", "")
@@ -636,10 +683,12 @@
           textRow.parentNode.insertBefore(unified, textRow);
         }
       });
-    } catch (_) { /* never break HA UI */ }
+    } catch (err) {
+      console.warn("[MS-Alexa] enhanceDeviceRows error:", err);
+    }
   }
 
-  // Optional dashboard card <ms-alexa-announce-card> showing ALL 4 unified input rows together
+  // Optional dashboard card <ms-alexa-announce-card>
   class MsAlexaAnnounceCard extends HTMLElement {
     setConfig(config) { this._config = config || {}; this._render(); }
     set hass(hass) {
@@ -705,8 +754,16 @@
     if (debounce) return;
     debounce = setTimeout(() => { debounce = null; enhanceDeviceRows(); }, 250);
   };
-  const mo = new MutationObserver(schedule);
-  if (document.body) mo.observe(document.body, { childList: true, subtree: true });
-  setInterval(enhanceDeviceRows, 1500);
-  setTimeout(enhanceDeviceRows, 500);
+  const start = () => {
+    if (document.body) {
+      new MutationObserver(schedule).observe(document.body, { childList: true, subtree: true });
+    }
+    setInterval(enhanceDeviceRows, 1200);
+    setTimeout(enhanceDeviceRows, 400);
+  };
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", start, { once: true });
+  } else {
+    start();
+  }
 })();
