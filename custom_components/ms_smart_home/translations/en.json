@@ -235,6 +235,7 @@
         "description": "Connect your Xiaomi / Mijia smart home devices and cameras using MIoT-Spec-V2.",
         "menu_options": {
           "xiaomi_browser_start": "Sign in with Official Xiaomi Browser Page",
+          "xiaomi_browser_paste": "Finish Browser Sign-In (Paste Redirect URL)",
           "xiaomi_qr": "Scan QR Code (Xiaomi Home / Mi Home App)",
           "xiaomi_password": "Xiaomi User ID / Email / Phone + Password",
           "xiaomi_token": "Paste Xiaomi Token JSON (2FA / Passkey)"
@@ -251,6 +252,14 @@
       "xiaomi_browser": {
         "title": "Sign in to Xiaomi",
         "description": "Complete sign-in on the official Xiaomi page. You will be returned to Home Assistant automatically."
+      },
+      "xiaomi_browser_paste": {
+        "title": "Finish Xiaomi Browser Sign-In",
+        "description": "Because Xiaomi only allows `http://homeassistant.local:8123` as the redirect URL, if your browser could not reach that page, simply copy the **entire URL** from the browser address bar (starting with `http://homeassistant.local:8123/api/webhook/...?code=...`) and paste it below.\n\n{error_detail}",
+        "data": {
+          "redirect_url": "Redirect URL containing ?code=...",
+          "region": "Xiaomi Region / Server"
+        }
       },
       "xiaomi_qr": {
         "title": "Scan Xiaomi Login QR Code",
