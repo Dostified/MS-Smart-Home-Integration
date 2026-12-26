@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 DOMAIN = "ms_smart_home"
-SW_VERSION = "1.9.17"
+SW_VERSION = "1.9.18"
 
 CONF_PROVIDER = "provider"
 
