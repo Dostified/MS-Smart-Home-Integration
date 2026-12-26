@@ -1,15 +1,17 @@
-/* MS Smart Home — Inline Right-Side Buttons, 2-Mode Voice Recorder & Music Provider Picker (v1.9.15)
+/* MS Smart Home — Unified Inline Alexa & Fire TV Input Controls (v1.9.16)
  *
- * Puts action buttons physically on the RIGHT SIDE of each Alexa / Fire TV input row (same line!):
- *   - Announcement / Notification -> [ input ][ 🎤 ][ ➤ ]  (clicking 🎤 opens 2-mode recorder: Voice Clip OR Speak-to-Text)
- *   - Play Music / Search Song    -> [ input ][ Provider ▼ ][ 🔍 ]
- *   - Launch App (Fire TV)        -> [ input ][ ➤ ]
- *   - Voice Command               -> [ input ][ 🎤 ][ ➤ ]
+ * Replaces each Alexa / Fire TV text row visually inside Home Assistant's Controls card
+ * with the approved unified single-row input box (keeping the original row hidden for HA sync):
+ *   - Announcement / Notification : [ icon ] [ Type message...     | 🎤 | ➤ ]  (+ 2-mode recorder drawer on mic tap)
+ *   - Play Music / Search Song    : [ icon ] [ Song, artist...   | Provider ▼ | 🔍 ]
+ *   - Voice Command               : [ icon ] [ Turn off light... | 🎤 | ➤ ]
+ *   - Launch App (Fire TV)        : [ icon ] [ YouTube, Netflix  | ➤ ]
+ * Leaves Drop-In Call, Player, Mute, Volume, Volume Down, and Volume Up completely untouched.
  * Also registers <ms-alexa-announce-card> (custom:ms-alexa-announce-card) for dashboards.
  */
 (() => {
-  if (window.__msAlexaControlsV1915) return;
-  window.__msAlexaControlsV1915 = true;
+  if (window.__msAlexaUnifiedV1916) return;
+  window.__msAlexaUnifiedV1916 = true;
 
   const DEFAULT_PROVIDERS = [
     { id: "", label: "Alexa Default" },
@@ -23,43 +25,69 @@
   ];
 
   const STYLE = `
-    .ms-ax-inline {
-      display: inline-flex; align-items: center; gap: 5px;
-      margin-left: 6px; flex: 0 0 auto; align-self: center;
+    .ms-ax-row {
+      display: flex; align-items: flex-start; gap: 16px;
+      margin: 8px 0; font-family: var(--paper-font-body1_-_font-family, system-ui, sans-serif);
     }
-    .ms-ax-icon-btn {
-      width: 36px; height: 36px; border-radius: 50%; border: none;
-      display: inline-flex; align-items: center; justify-content: center;
-      cursor: pointer; padding: 0; color: #fff;
-      box-shadow: 0 2px 6px rgba(0,0,0,0.28);
-      transition: transform 0.1s ease, opacity 0.15s ease;
-      font-size: 16px; line-height: 1; flex: 0 0 auto;
+    .ms-ax-lead {
+      width: 24px; height: 48px; display: flex; align-items: center; justify-content: center;
+      color: var(--state-icon-color, var(--paper-item-icon-color, #44739e)); flex: 0 0 24px;
     }
-    .ms-ax-icon-btn:active { transform: scale(0.93); }
-    .ms-ax-icon-btn:disabled { opacity: 0.45; cursor: not-allowed; }
-    .ms-ax-icon-btn svg { width: 18px; height: 18px; fill: currentColor; pointer-events: none; }
-    .ms-ax-send { background: #03a9f4; }
-    .ms-ax-search { background: #22c55e; }
-    .ms-ax-mic { background: #ef4444; }
-    .ms-ax-mic.active { background: #b91c1c; animation: msAxPulse 1s ease-in-out infinite; }
+    .ms-ax-lead svg { width: 22px; height: 22px; fill: currentColor; }
+    .ms-ax-col { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+    .ms-ax-box {
+      display: flex; align-items: center; gap: 5px;
+      background: var(--mdc-text-field-fill-color, rgba(255,255,255,0.06));
+      border: 1px solid var(--divider-color, rgba(255,255,255,0.14));
+      border-bottom: 2px solid var(--secondary-text-color, rgba(255,255,255,0.42));
+      border-radius: 6px 6px 2px 2px;
+      padding: 6px 7px 6px 12px;
+      transition: border-color 0.15s ease;
+    }
+    .ms-ax-box:focus-within { border-bottom-color: var(--primary-color, #03a9f4); }
+    .ms-ax-field { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+    .ms-ax-label {
+      font-size: 11px; line-height: 1.2;
+      color: var(--secondary-text-color, rgba(255,255,255,0.62));
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .ms-ax-input {
+      width: 100%; border: none; background: transparent; outline: none; padding: 2px 0 0 0;
+      font-size: 14px; color: var(--primary-text-color, #f8fafc); min-width: 0;
+      font-family: inherit;
+    }
+    .ms-ax-input::placeholder { color: var(--secondary-text-color, rgba(255,255,255,0.42)); }
     .ms-ax-prov {
-      height: 34px; max-width: 118px; padding: 0 6px; border-radius: 8px;
-      border: 1px solid rgba(255,255,255,0.22);
+      height: 32px; max-width: 112px; padding: 0 5px; border-radius: 6px;
+      border: 1px solid var(--divider-color, rgba(255,255,255,0.22));
       background: var(--card-background-color, #1e293b);
       color: var(--primary-text-color, #f8fafc);
-      font-size: 11.5px; font-weight: 500; cursor: pointer;
+      font-size: 11.5px; font-weight: 500; cursor: pointer; flex: 0 0 auto;
     }
+    .ms-ax-ibtn {
+      width: 34px; height: 34px; border-radius: 999px; border: none; padding: 0;
+      display: inline-flex; align-items: center; justify-content: center;
+      cursor: pointer; color: #fff; flex: 0 0 34px;
+      box-shadow: 0 1px 4px rgba(0,0,0,0.3);
+      transition: transform 0.1s ease, opacity 0.15s ease, filter 0.15s ease;
+    }
+    .ms-ax-ibtn:hover { filter: brightness(1.08); }
+    .ms-ax-ibtn:active { transform: scale(0.92); }
+    .ms-ax-ibtn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .ms-ax-ibtn svg { width: 17px; height: 17px; fill: currentColor; pointer-events: none; }
+    .ms-ax-mic { background: #ef4444; }
+    .ms-ax-mic.active { background: #b91c1c; animation: msAxPulse 1s ease-in-out infinite; }
+    .ms-ax-send { background: #03a9f4; }
+    .ms-ax-search { background: #22c55e; }
     .ms-ax-drawer {
       display: flex; flex-direction: column; gap: 6px;
-      margin: 4px 0 8px 40px; padding: 8px 10px;
-      border-radius: 10px;
-      background: rgba(3, 169, 244, 0.08);
-      border: 1px solid rgba(3, 169, 244, 0.25);
-      font-family: var(--paper-font-body1_-_font-family, system-ui, sans-serif);
+      padding: 8px 10px; border-radius: 10px;
+      border: 1px solid rgba(3,169,244,0.4);
+      background: rgba(3,169,244,0.1);
     }
-    .ms-ax-drawer-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .ms-ax-drawer-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
     .ms-ax-pill {
-      display: inline-flex; align-items: center; gap: 5px;
+      display: inline-flex; align-items: center; gap: 6px;
       padding: 6px 12px; border-radius: 999px; border: none;
       font-size: 12px; font-weight: 600; cursor: pointer; color: #fff;
     }
@@ -68,35 +96,42 @@
     .ms-ax-pill-clip.recording { background: #b91c1c; animation: msAxPulse 1s ease-in-out infinite; }
     .ms-ax-pill-stt { background: #8b5cf6; }
     .ms-ax-pill-stt.recording { background: #6d28d9; animation: msAxPulse 1s ease-in-out infinite; }
-    .ms-ax-pill-send { background: #03a9f4; margin-left: auto; }
+    .ms-ax-pill-dot { width: 7px; height: 7px; border-radius: 50%; background: #fff; }
     .ms-ax-pill-sec {
       background: rgba(255,255,255,0.1);
       color: var(--primary-text-color, #e5e7eb);
-      border: 1px solid rgba(255,255,255,0.18);
+      border: 1px solid rgba(255,255,255,0.2);
     }
-    .ms-ax-status { font-size: 11.5px; color: var(--secondary-text-color, #9ca3af); margin: 2px 0 6px 40px; }
+    .ms-ax-close {
+      margin-left: auto; background: transparent; border: none;
+      color: var(--secondary-text-color, #9ca3af); font-size: 12px; cursor: pointer; padding: 4px 6px;
+    }
+    .ms-ax-audio { width: 100%; height: 32px; }
+    .ms-ax-status { font-size: 11.5px; color: var(--secondary-text-color, #9ca3af); }
     .ms-ax-status:empty { display: none; }
     .ms-ax-status.ok { color: #22c55e; }
     .ms-ax-status.err { color: #f87171; }
-    .ms-ax-audio { width: 100%; height: 32px; }
     @keyframes msAxPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.6; } }
-    /* Dashboard card */
-    .ms-ax-card { padding: 16px; display: flex; flex-direction: column; gap: 10px; }
-    .ms-ax-card-title { font-size: 16px; font-weight: 600; }
-    .ms-ax-card-row { display: flex; align-items: center; gap: 6px; }
-    .ms-ax-input, .ms-ax-select {
-      flex: 1; min-width: 0; box-sizing: border-box;
-      padding: 9px 11px; border-radius: 10px;
-      border: 1px solid var(--divider-color, rgba(255,255,255,0.2));
-      background: var(--card-background-color, #1e293b);
-      color: var(--primary-text-color, #f8fafc);
-      font-size: 13.5px;
-    }
+    .ms-ax-card { padding: 16px; display: flex; flex-direction: column; gap: 6px; }
+    .ms-ax-card-head { font-size: 16px; font-weight: 600; margin-bottom: 4px; display: flex; align-items: center; justify-content: space-between; }
   `;
 
-  const ICON_SEND = `<svg viewBox="0 0 24 24"><path d="M2,21L23,12L2,3V10L17,12L2,14V21Z"/></svg>`;
-  const ICON_SEARCH = `<svg viewBox="0 0 24 24"><path d="M9.5,3A6.5,6.5 0 0,1 16,9.5C16,11.11 15.41,12.59 14.44,13.73L14.71,14H15.5L20.5,19L19,20.5L14,15.5V14.71L13.73,14.44C12.59,15.41 11.11,16 9.5,16A6.5,6.5 0 0,1 3,9.5A6.5,6.5 0 0,1 9.5,3M9.5,5C7,5 5,7 5,9.5C5,12 7,14 9.5,14C12,14 14,12 14,9.5C14,7 12,5 9.5,5Z"/></svg>`;
-  const ICON_MIC = `<svg viewBox="0 0 24 24"><path d="M12,2A3,3 0 0,1 15,5V11A3,3 0 0,1 12,14A3,3 0 0,1 9,11V5A3,3 0 0,1 12,2M19,11C19,14.53 16.39,17.44 13,17.93V21H11V17.93C7.61,17.44 5,14.53 5,11H7A5,5 0 0,0 12,16A5,5 0 0,0 17,11H19Z"/></svg>`;
+  const ICONS = {
+    announce: `<svg viewBox="0 0 24 24"><path d="M12,8H4A2,2 0 0,0 2,10V14A2,2 0 0,0 4,16H5V20A1,1 0 0,0 6,21H8A1,1 0 0,0 9,20V16H12L17,20V4L12,8M21.5,12C21.5,13.71 20.54,15.26 19,16V8C20.53,8.75 21.5,10.3 21.5,12Z"/></svg>`,
+    play_music: `<svg viewBox="0 0 24 24"><path d="M12,3V13.55A4,4 0 1,0 14,17V7H18V3H12Z"/></svg>`,
+    voice_command: `<svg viewBox="0 0 24 24"><path d="M12,2A3,3 0 0,1 15,5V11A3,3 0 0,1 12,14A3,3 0 0,1 9,11V5A3,3 0 0,1 12,2M19,11C19,14.53 16.39,17.44 13,17.93V21H11V17.93C7.61,17.44 5,14.53 5,11H7A5,5 0 0,0 12,16A5,5 0 0,0 17,11H19Z"/></svg>`,
+    launch_app: `<svg viewBox="0 0 24 24"><path d="M14,3V5H17.59L7.76,14.83L9.17,16.24L19,6.41V10H21V3M19,19H5V5H12V3H5C3.89,3 3,3.9 3,5V19A2,2 0 0,0 5,21H19A2,2 0 0,0 21,19V12H19V19Z"/></svg>`,
+    mic: `<svg viewBox="0 0 24 24"><path d="M12,2A3,3 0 0,1 15,5V11A3,3 0 0,1 12,14A3,3 0 0,1 9,11V5A3,3 0 0,1 12,2M19,11C19,14.53 16.39,17.44 13,17.93V21H11V17.93C7.61,17.44 5,14.53 5,11H7A5,5 0 0,0 12,16A5,5 0 0,0 17,11H19Z"/></svg>`,
+    send: `<svg viewBox="0 0 24 24"><path d="M2,21L23,12L2,3V10L17,12L2,14V21Z"/></svg>`,
+    search: `<svg viewBox="0 0 24 24"><path d="M9.5,3A6.5,6.5 0 0,1 16,9.5C16,11.11 15.41,12.59 14.44,13.73L14.71,14H15.5L20.5,19L19,20.5L14,15.5V14.71L13.73,14.44C12.59,15.41 11.11,16 9.5,16A6.5,6.5 0 0,1 3,9.5A6.5,6.5 0 0,1 9.5,3M9.5,5C7,5 5,7 5,9.5C5,12 7,14 9.5,14C12,14 14,12 14,9.5C14,7 12,5 9.5,5Z"/></svg>`,
+  };
+
+  const META = {
+    announce: { label: "Announcement / Notification", placeholder: "Type message or tap mic...", mic: true, clip: true, search: false },
+    play_music: { label: "Play Music / Search Song", placeholder: "Song, artist, or playlist...", mic: false, clip: false, search: true },
+    voice_command: { label: "Voice Command", placeholder: "e.g. turn off bedroom light", mic: true, clip: false, search: false },
+    launch_app: { label: "Launch App", placeholder: "e.g. YouTube, Netflix, Prime Video", mic: false, clip: false, search: false },
+  };
 
   function getHass() {
     const ha = document.querySelector("home-assistant");
@@ -144,14 +179,12 @@
 
   async function sendAction({ entry_id, device_id, field, message, provider, audioBlob, transcript }) {
     const payload = {
-      entry_id,
-      device_id,
-      field: field || "announce",
+      entry_id, device_id, field,
       message: message || "",
       provider: provider || "",
       transcript: transcript || message || "",
     };
-    if (audioBlob && payload.field === "announce") {
+    if (audioBlob && field === "announce") {
       payload.audio_b64 = await blobToBase64(audioBlob);
       payload.mime_type = audioBlob.type || "audio/webm";
     }
@@ -171,11 +204,8 @@
     return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
   }
 
-  // Two distinct, reliable recording engines:
-  //   mode === "clip" -> MediaRecorder captures real voice audio (MP3 on Alexa)
-  //   mode === "stt"  -> SpeechRecognition transcribes spoken words straight into the input box
   function createDualRecorder(onUpdate) {
-    let activeMode = ""; // "" | "clip" | "stt"
+    let activeMode = "";
     let mediaRecorder = null;
     let stream = null;
     let chunks = [];
@@ -202,17 +232,17 @@
       stop();
       clearAudio();
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        emit({ error: "Voice Clip needs HTTPS (open Home Assistant via https://redmi.dostified.com)." });
+        emit({ error: "Voice Clip requires HTTPS (open Home Assistant via https://redmi.dostified.com)." });
         return;
       }
       if (!window.MediaRecorder) {
-        emit({ error: "This browser does not support audio recording. Try Speak to Text instead." });
+        emit({ error: "Audio recording is not supported in this browser. Try Speak to Text instead." });
         return;
       }
       try {
         stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
       } catch (err) {
-        emit({ error: `Microphone blocked: ${err.message || err}. Allow microphone permission for this site.` });
+        emit({ error: `Microphone permission denied: ${err.message || err}` });
         return;
       }
       chunks = [];
@@ -227,19 +257,15 @@
       }
       mediaRecorder.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) chunks.push(ev.data); };
       mediaRecorder.onerror = (ev) => {
-        const msg = (ev.error && ev.error.message) || "Recording failed";
-        activeMode = "";
-        cleanup();
-        emit({ error: msg });
+        activeMode = ""; cleanup();
+        emit({ error: (ev.error && ev.error.message) || "Recording failed" });
       };
       mediaRecorder.onstop = () => {
         if (chunks.length) {
           audioBlob = new Blob(chunks, { type: (mediaRecorder && mediaRecorder.mimeType) || chosen || "audio/webm" });
           audioUrl = URL.createObjectURL(audioBlob);
         }
-        activeMode = "";
-        cleanup();
-        emit();
+        activeMode = ""; cleanup(); emit();
       };
       activeMode = "clip";
       startedAt = Date.now();
@@ -252,7 +278,7 @@
       stop();
       const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
       if (!SR) {
-        emit({ error: "Speak-to-Text is not supported in this browser (use Chrome / Edge on HTTPS)." });
+        emit({ error: "Speak-to-Text needs Chrome / Edge on HTTPS." });
         return;
       }
       try {
@@ -263,9 +289,7 @@
         transcript = "";
         recognition.onresult = (ev) => {
           let txt = "";
-          for (let i = 0; i < ev.results.length; i++) {
-            txt += ev.results[i][0].transcript + " ";
-          }
+          for (let i = 0; i < ev.results.length; i++) txt += ev.results[i][0].transcript + " ";
           transcript = txt.trim();
           emit();
         };
@@ -273,16 +297,10 @@
           const msg = ev.error === "not-allowed"
             ? "Microphone permission denied. Allow microphone in browser settings."
             : `Speech recognition error: ${ev.error || "unknown"}`;
-          activeMode = "";
-          cleanup();
-          emit({ error: msg });
+          activeMode = ""; cleanup(); emit({ error: msg });
         };
         recognition.onend = () => {
-          if (activeMode === "stt") {
-            activeMode = "";
-            cleanup();
-            emit();
-          }
+          if (activeMode === "stt") { activeMode = ""; cleanup(); emit(); }
         };
         activeMode = "stt";
         startedAt = Date.now();
@@ -290,9 +308,8 @@
         timer = setInterval(() => emit(), 500);
         emit();
       } catch (err) {
-        activeMode = "";
-        cleanup();
-        emit({ error: `Could not start Speak-to-Text: ${err.message || err}` });
+        activeMode = ""; cleanup();
+        emit({ error: `Speak-to-Text failed: ${err.message || err}` });
       }
     }
 
@@ -300,59 +317,75 @@
       if (activeMode === "clip" && mediaRecorder) {
         try { mediaRecorder.stop(); } catch (_) { activeMode = ""; cleanup(); emit(); }
       } else if (activeMode === "stt" && recognition) {
-        activeMode = "";
-        cleanup();
-        emit();
+        activeMode = ""; cleanup(); emit();
       }
     }
 
     function clearAudio() {
       if (audioUrl) { try { URL.revokeObjectURL(audioUrl); } catch (_) {} }
-      audioBlob = null;
-      audioUrl = "";
-      chunks = [];
-      emit();
+      audioBlob = null; audioUrl = ""; chunks = []; emit();
     }
 
     return { startClip, startStt, stop, clearAudio, getMode: () => activeMode };
   }
 
-  function createControlSet({ field, getDevice, getText, setText, focusInput, inlineRight = true }) {
-    const rightGroup = document.createElement("div");
-    rightGroup.className = "ms-ax-inline";
-    rightGroup.setAttribute("data-ms-ax-right", field);
+  // Builds the EXACT approved unified single-row input box
+  function buildUnifiedRow({ field, initialValue = "", getDevice }) {
+    const meta = META[field];
+    const row = document.createElement("div");
+    row.className = "ms-ax-row";
+    row.setAttribute("data-ms-ax-unified", field);
+
+    const lead = document.createElement("div");
+    lead.className = "ms-ax-lead";
+    lead.innerHTML = ICONS[field] || ICONS.announce;
+
+    const col = document.createElement("div");
+    col.className = "ms-ax-col";
+
+    const box = document.createElement("div");
+    box.className = "ms-ax-box";
+
+    const fieldWrap = document.createElement("div");
+    fieldWrap.className = "ms-ax-field";
+
+    const label = document.createElement("div");
+    label.className = "ms-ax-label";
+    label.textContent = meta.label;
+
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "ms-ax-input";
+    input.placeholder = meta.placeholder;
+    input.value = initialValue && initialValue !== "unknown" && initialValue !== "unavailable" ? initialValue : "";
+    fieldWrap.append(label, input);
+    box.appendChild(fieldWrap);
 
     const status = document.createElement("div");
     status.className = "ms-ax-status";
+    const showStatus = (msg, kind = "") => {
+      status.className = `ms-ax-status${kind ? " " + kind : ""}`;
+      status.textContent = msg;
+    };
 
-    const drawer = document.createElement("div");
-    drawer.className = "ms-ax-drawer";
-    drawer.style.display = "none";
-
-    // Music provider selector right beside the search input
+    // Music provider selector inside the Play Music input box
     let provSelect = null;
-    if (field === "play_music") {
+    if (meta.search) {
       provSelect = document.createElement("select");
       provSelect.className = "ms-ax-prov";
-      provSelect.title = "Choose music provider";
+      provSelect.title = "Music provider";
       cachedProviders.forEach((p) => {
         const o = document.createElement("option");
-        o.value = p.id;
-        o.textContent = p.label;
+        o.value = p.id; o.textContent = p.label;
         provSelect.appendChild(o);
       });
-      provSelect.addEventListener("click", (e) => e.stopPropagation());
-      provSelect.addEventListener("change", (e) => e.stopPropagation());
-      rightGroup.appendChild(provSelect);
-      // Hydrate latest providers & saved selection
+      box.appendChild(provSelect);
       loadMeta().then(({ providers }) => {
-        if (!provSelect) return;
         const prev = provSelect.value;
         provSelect.innerHTML = "";
         providers.forEach((p) => {
           const o = document.createElement("option");
-          o.value = p.id;
-          o.textContent = p.label;
+          o.value = p.id; o.textContent = p.label;
           provSelect.appendChild(o);
         });
         if (prev) provSelect.value = prev;
@@ -362,77 +395,75 @@
       });
     }
 
-    // Mic button for Announcement & Voice Command (opens 2-mode recorder drawer)
-    let micBtn = null;
-    let recState = { activeMode: "", audioBlob: null, audioUrl: "", transcript: "", seconds: 0 };
-    const showStatus = (text, kind = "") => {
-      status.className = `ms-ax-status${kind ? " " + kind : ""}`;
-      status.textContent = text;
-    };
+    // 2-mode recorder drawer (only opens when Mic is tapped)
+    const drawer = document.createElement("div");
+    drawer.className = "ms-ax-drawer";
+    drawer.style.display = "none";
+    const drawerRow = document.createElement("div");
+    drawerRow.className = "ms-ax-drawer-row";
 
     const clipBtn = document.createElement("button");
     clipBtn.type = "button";
     clipBtn.className = "ms-ax-pill ms-ax-pill-clip";
-    clipBtn.textContent = "🎙️ Record Voice Clip";
+    clipBtn.innerHTML = `<span class="ms-ax-pill-dot"></span><span>Record Voice Clip</span>`;
 
     const sttBtn = document.createElement("button");
     sttBtn.type = "button";
     sttBtn.className = "ms-ax-pill ms-ax-pill-stt";
-    sttBtn.textContent = "🗣️ Speak to Text";
+    sttBtn.textContent = "Speak to Text";
 
     const clearBtn = document.createElement("button");
     clearBtn.type = "button";
     clearBtn.className = "ms-ax-pill ms-ax-pill-sec";
-    clearBtn.textContent = "✕ Clear";
+    clearBtn.textContent = "Clear";
     clearBtn.style.display = "none";
 
     const closeBtn = document.createElement("button");
     closeBtn.type = "button";
-    closeBtn.className = "ms-ax-pill ms-ax-pill-sec";
+    closeBtn.className = "ms-ax-close";
     closeBtn.textContent = "Close";
-    closeBtn.style.marginLeft = "auto";
 
     const audio = document.createElement("audio");
     audio.className = "ms-ax-audio";
     audio.controls = true;
     audio.style.display = "none";
 
-    const drawerRow = document.createElement("div");
-    drawerRow.className = "ms-ax-drawer-row";
-    if (field === "announce") drawerRow.append(clipBtn, sttBtn, clearBtn, closeBtn);
+    if (meta.clip) drawerRow.append(clipBtn, sttBtn, clearBtn, closeBtn);
     else drawerRow.append(sttBtn, closeBtn);
     drawer.append(drawerRow, audio);
 
+    let micBtn = null;
+    let recState = { activeMode: "", audioBlob: null, audioUrl: "", transcript: "", seconds: 0 };
     const recorder = createDualRecorder((st) => {
       recState = st;
-      if (st.error) showStatus(`✕ ${st.error}`, "err");
+      if (st.error) showStatus(st.error, "err");
       if (st.activeMode === "clip") {
         clipBtn.classList.add("recording");
-        clipBtn.textContent = `⏹ Stop Clip (${fmtTime(st.seconds)})`;
+        clipBtn.lastElementChild.textContent = `Stop (${fmtTime(st.seconds)})`;
         sttBtn.disabled = true;
         if (micBtn) micBtn.classList.add("active");
         showStatus(`Recording voice clip… ${fmtTime(st.seconds)}`);
       } else if (st.activeMode === "stt") {
         sttBtn.classList.add("recording");
-        sttBtn.textContent = `⏹ Stop (${fmtTime(st.seconds)})`;
+        sttBtn.textContent = `Stop (${fmtTime(st.seconds)})`;
         clipBtn.disabled = true;
         if (micBtn) micBtn.classList.add("active");
-        if (st.transcript && setText) setText(st.transcript);
+        if (st.transcript) input.value = st.transcript;
         showStatus(st.transcript ? `Heard: "${st.transcript}"` : "Listening… speak now");
       } else {
         clipBtn.classList.remove("recording");
-        clipBtn.textContent = st.audioBlob ? "🎙️ Re-record Clip" : "🎙️ Record Voice Clip";
+        clipBtn.lastElementChild.textContent = st.audioBlob ? "Re-record Clip" : "Record Voice Clip";
         sttBtn.classList.remove("recording");
-        sttBtn.textContent = "🗣️ Speak to Text";
+        sttBtn.textContent = "Speak to Text";
         clipBtn.disabled = false;
         sttBtn.disabled = false;
         if (micBtn) micBtn.classList.remove("active");
-        if (st.transcript && setText) setText(st.transcript);
+        if (st.transcript) input.value = st.transcript;
         if (st.audioUrl) {
           audio.src = st.audioUrl;
           audio.style.display = "block";
           clearBtn.style.display = "inline-flex";
-          if (!st.error) showStatus("Voice clip ready! Preview above, then tap ➤ on the right.");
+          if (!st.error) showStatus("Voice clip ready! Tap the blue Send icon on the right.");
         } else {
           audio.style.display = "none";
           audio.src = "";
@@ -441,70 +472,53 @@
       }
     });
 
-    if (field === "announce" || field === "voice_command") {
+    if (meta.mic) {
       micBtn = document.createElement("button");
       micBtn.type = "button";
-      micBtn.className = "ms-ax-icon-btn ms-ax-mic";
-      micBtn.title = field === "announce" ? "Record voice (Clip or Speak-to-Text)" : "Speak command";
-      micBtn.innerHTML = ICON_MIC;
+      micBtn.className = "ms-ax-ibtn ms-ax-mic";
+      micBtn.title = meta.clip ? "Record voice (2 options)" : "Speak command";
+      micBtn.innerHTML = ICONS.mic;
       micBtn.addEventListener("click", (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        if (recorder.getMode()) {
-          recorder.stop();
-          return;
-        }
+        e.preventDefault(); e.stopPropagation();
+        if (recorder.getMode()) { recorder.stop(); return; }
         drawer.style.display = drawer.style.display === "none" ? "flex" : "none";
-        if (drawer.style.display === "flex" && field === "announce") {
-          showStatus("Choose: Record Voice Clip (your voice) or Speak to Text.");
-        }
       });
-      rightGroup.appendChild(micBtn);
+      box.appendChild(micBtn);
     }
 
     clipBtn.addEventListener("click", (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      if (recorder.getMode() === "clip") recorder.stop();
-      else recorder.startClip();
+      e.preventDefault(); e.stopPropagation();
+      if (recorder.getMode() === "clip") recorder.stop(); else recorder.startClip();
     });
     sttBtn.addEventListener("click", (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      if (recorder.getMode() === "stt") recorder.stop();
-      else recorder.startStt();
+      e.preventDefault(); e.stopPropagation();
+      if (recorder.getMode() === "stt") recorder.stop(); else recorder.startStt();
     });
     clearBtn.addEventListener("click", (e) => {
-      e.preventDefault();
-      e.stopPropagation();
+      e.preventDefault(); e.stopPropagation();
       recorder.clearAudio();
       showStatus("Recording cleared.");
     });
     closeBtn.addEventListener("click", (e) => {
-      e.preventDefault();
-      e.stopPropagation();
+      e.preventDefault(); e.stopPropagation();
       recorder.stop();
       drawer.style.display = "none";
     });
 
-    // Primary right-side action button: Search (Play Music) or Send (Announcement / Launch App / Voice Command)
     const primaryBtn = document.createElement("button");
     primaryBtn.type = "button";
-    primaryBtn.className = `ms-ax-icon-btn ${field === "play_music" ? "ms-ax-search" : "ms-ax-send"}`;
-    primaryBtn.title = field === "play_music" ? "Search & play on selected provider" : (field === "launch_app" ? "Launch app" : "Send");
-    primaryBtn.innerHTML = field === "play_music" ? ICON_SEARCH : ICON_SEND;
+    primaryBtn.className = `ms-ax-ibtn ${meta.search ? "ms-ax-search" : "ms-ax-send"}`;
+    primaryBtn.title = meta.search ? "Search & play song" : (field === "launch_app" ? "Open app" : "Send");
+    primaryBtn.innerHTML = meta.search ? ICONS.search : ICONS.send;
 
     async function doSend() {
       const dev = await getDevice();
-      if (!dev) {
-        showStatus("Could not find matching Alexa / Fire TV device.", "err");
-        return;
-      }
-      const message = String(getText() || "").trim();
+      if (!dev) { showStatus("Could not match this Alexa / Fire TV device.", "err"); return; }
+      const message = input.value.trim();
       const hasAudio = field === "announce" && Boolean(recState.audioBlob);
       if (!hasAudio && !message) {
-        showStatus(field === "play_music" ? "Type a song name first." : "Type a message or record voice first.", "err");
-        if (focusInput) focusInput();
+        showStatus(meta.search ? "Type a song name first." : "Type a message or record voice first.", "err");
+        input.focus();
         return;
       }
       primaryBtn.disabled = true;
@@ -520,10 +534,7 @@
           transcript: recState.transcript || message,
         });
         showStatus(`✓ ${res.detail || `Sent to ${dev.name}!`}`, "ok");
-        if (hasAudio) {
-          recorder.clearAudio();
-          drawer.style.display = "none";
-        }
+        if (hasAudio) { recorder.clearAudio(); drawer.style.display = "none"; }
       } catch (err) {
         showStatus(`✕ ${err.message || err}`, "err");
       } finally {
@@ -531,17 +542,15 @@
       }
     }
 
-    primaryBtn.addEventListener("click", (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      doSend();
-    });
-    rightGroup.appendChild(primaryBtn);
+    primaryBtn.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); doSend(); });
+    input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); doSend(); } });
+    box.appendChild(primaryBtn);
 
-    return { rightGroup, drawer, status, doSend, recorder };
+    col.append(box, drawer, status);
+    row.append(lead, col);
+    return row;
   }
 
-  // ---- Part 1: Inline right-side attachment inside every Alexa / Fire TV hui-text-entity-row ----
   function walkShadow(root, cb) {
     if (!root) return;
     cb(root);
@@ -552,9 +561,9 @@
   }
 
   function ensureStyleIn(root) {
-    if (!root || !root.querySelector || root.querySelector("style[data-ms-ax-style='1915']")) return;
+    if (!root || !root.querySelector || root.querySelector("style[data-ms-ax-style='1916']")) return;
     const st = document.createElement("style");
-    st.setAttribute("data-ms-ax-style", "1915");
+    st.setAttribute("data-ms-ax-style", "1916");
     st.textContent = STYLE;
     root.appendChild(st);
   }
@@ -566,123 +575,71 @@
       for (const el of root.querySelectorAll("h1, .header .title, [slot='header'], ha-dialog-header")) {
         const txt = (el.textContent || "").trim();
         if (txt && txt.length < 80 && txt !== "Controls" && txt !== "Home Assistant") {
-          name = txt;
-          return;
+          name = txt; return;
         }
       }
     });
     return name;
   }
 
-  function readInputInside(rowEl) {
-    let input = null;
-    walkShadow(rowEl, (r) => {
-      if (input || !r.querySelector) return;
-      const cand = r.querySelector("input, textarea");
-      if (cand) input = cand;
-    });
-    return input;
-  }
-
   function detectField(fname, label, entityId) {
     const hay = `${fname} ${label} ${entityId}`;
     if (hay.includes("announcement")) return "announce";
     if (hay.includes("play_music") || hay.includes("play music") || hay.includes("search song")) return "play_music";
-    if (hay.includes("launch_app") || hay.includes("launch app")) return "launch_app";
     if (hay.includes("voice_command") || hay.includes("voice command")) return "voice_command";
+    if (hay.includes("launch_app") || hay.includes("launch app")) return "launch_app";
     return "";
-  }
-
-  function attachRightSide(row, field, stateObj, fname) {
-    const sr = row.shadowRoot;
-    const generic = sr && sr.querySelector("hui-generic-entity-row");
-    const targetParent = generic || sr || row;
-    ensureStyleIn(sr || row);
-    if (generic && generic.shadowRoot) ensureStyleIn(generic.shadowRoot);
-
-    const set = createControlSet({
-      field,
-      getDevice: async () => {
-        const { devices } = await loadMeta(true);
-        if (!devices.length) return null;
-        const cleanFn = fname
-          .replace("announcement / notification", "")
-          .replace("play music / search song", "")
-          .replace("voice command", "")
-          .replace("launch app", "")
-          .trim();
-        if (cleanFn) {
-          const exact = devices.find((d) => cleanFn.includes(d.name.toLowerCase()) || d.name.toLowerCase().includes(cleanFn));
-          if (exact) return exact;
-        }
-        const heading = findDeviceNameFromPage().toLowerCase();
-        if (heading) {
-          const byHead = devices.find((d) => heading.includes(d.name.toLowerCase()) || d.name.toLowerCase().includes(heading));
-          if (byHead) return byHead;
-        }
-        return devices[0];
-      },
-      getText: () => {
-        const inp = readInputInside(row);
-        if (inp && inp.value != null) return inp.value;
-        return stateObj && stateObj.state && stateObj.state !== "unknown" ? stateObj.state : "";
-      },
-      setText: (txt) => {
-        const inp = readInputInside(row);
-        if (inp) {
-          inp.value = txt;
-          inp.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
-          inp.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
-        }
-      },
-      focusInput: () => {
-        const inp = readInputInside(row);
-        if (inp) inp.focus();
-      },
-    });
-
-    // Place the buttons on the RIGHT SIDE of the exact same input line!
-    if (generic) {
-      generic.style.display = "flex";
-      generic.style.alignItems = "center";
-      const tf = generic.querySelector("ha-textfield, input");
-      if (tf) {
-        tf.style.flex = "1";
-        tf.style.minWidth = "0";
-      }
-      generic.appendChild(set.rightGroup);
-    } else {
-      targetParent.appendChild(set.rightGroup);
-    }
-
-    // Drawer (only visible when Mic is tapped) & status line right underneath inside the row's container
-    if (row.parentNode) {
-      ensureStyleIn(row.parentNode.getRootNode ? row.parentNode.getRootNode() : row.parentNode);
-      row.parentNode.insertBefore(set.status, row.nextSibling);
-      row.parentNode.insertBefore(set.drawer, row.nextSibling);
-    }
   }
 
   function enhanceDeviceRows() {
     try {
       walkShadow(document, (root) => {
         if (!root.querySelectorAll) return;
-        for (const row of root.querySelectorAll("hui-text-entity-row")) {
-          if (row.getAttribute("data-ms-ax-done") === "1915") continue;
-          const label = ((row.shadowRoot && row.shadowRoot.textContent) || row.textContent || "").toLowerCase();
-          const stateObj = row.hass && row.config && row.config.entity ? row.hass.states[row.config.entity] : null;
+        for (const textRow of root.querySelectorAll("hui-text-entity-row")) {
+          if (textRow.getAttribute("data-ms-ax-done") === "1916") continue;
+          const label = ((textRow.shadowRoot && textRow.shadowRoot.textContent) || textRow.textContent || "").toLowerCase();
+          const stateObj = textRow.hass && textRow.config && textRow.config.entity ? textRow.hass.states[textRow.config.entity] : null;
           const fname = ((stateObj && stateObj.attributes && stateObj.attributes.friendly_name) || "").toLowerCase();
-          const entityId = ((row.config && row.config.entity) || "").toLowerCase();
+          const entityId = ((textRow.config && textRow.config.entity) || "").toLowerCase();
           const field = detectField(fname, label, entityId);
-          if (!field) continue;
-          row.setAttribute("data-ms-ax-done", "1915");
-          attachRightSide(row, field, stateObj, fname);
+          if (!field || !textRow.parentNode) continue;
+
+          textRow.setAttribute("data-ms-ax-done", "1916");
+          // Hide the plain HA text row and place our approved unified single-row box right in its exact slot
+          textRow.style.setProperty("display", "none", "important");
+          ensureStyleIn(textRow.parentNode.getRootNode ? textRow.parentNode.getRootNode() : textRow.parentNode);
+
+          const unified = buildUnifiedRow({
+            field,
+            initialValue: stateObj ? stateObj.state : "",
+            getDevice: async () => {
+              const { devices } = await loadMeta(true);
+              if (!devices.length) return null;
+              const cleanFn = fname
+                .replace("announcement / notification", "")
+                .replace("play music / search song", "")
+                .replace("voice command", "")
+                .replace("launch app", "")
+                .trim();
+              if (cleanFn) {
+                const exact = devices.find((d) => cleanFn.includes(d.name.toLowerCase()) || d.name.toLowerCase().includes(cleanFn));
+                if (exact) return exact;
+              }
+              const heading = findDeviceNameFromPage().toLowerCase();
+              if (heading) {
+                const byHead = devices.find((d) => heading.includes(d.name.toLowerCase()) || d.name.toLowerCase().includes(heading));
+                if (byHead) return byHead;
+              }
+              return devices[0];
+            },
+          });
+          textRow.parentNode.insertBefore(unified, textRow);
         }
       });
     } catch (_) { /* never break HA UI */ }
   }
 
-  // ---- Part 2: Optional dashboard card <ms-alexa-announce-card> ----
+  // Optional dashboard card <ms-alexa-announce-card> showing ALL 4 unified input rows together
   class MsAlexaAnnounceCard extends HTMLElement {
     setConfig(config) { this._config = config || {}; this._render(); }
     set hass(hass) {
@@ -694,51 +651,42 @@
       const { devices } = await loadMeta(true);
       this.shadowRoot.innerHTML = `<style>${STYLE}</style>
         <ha-card><div class="ms-ax-card">
-          <div class="ms-ax-card-title">📢 Alexa & Fire TV Controls</div>
-          <select class="ms-ax-select" id="dev"></select>
-          <select class="ms-ax-select" id="fld">
-            <option value="announce">📢 Announcement / Notification</option>
-            <option value="play_music">🔍 Play Music / Search Song</option>
-            <option value="launch_app">🚀 Launch App (Fire TV)</option>
-            <option value="voice_command">🎤 Voice Command</option>
-          </select>
-          <div class="ms-ax-card-row" id="inputRow">
-            <input class="ms-ax-input" id="msg" type="text" placeholder="Type message, song, or command…" />
+          <div class="ms-ax-card-head">
+            <span>Controls</span>
+            <select id="dev" class="ms-ax-prov" style="max-width:200px;"></select>
           </div>
-          <div id="extras"></div>
+          <div id="rows"></div>
         </div></ha-card>`;
       const sel = this.shadowRoot.getElementById("dev");
-      const fld = this.shadowRoot.getElementById("fld");
-      const inputRow = this.shadowRoot.getElementById("inputRow");
-      const msg = this.shadowRoot.getElementById("msg");
-      const extras = this.shadowRoot.getElementById("extras");
+      const rowsEl = this.shadowRoot.getElementById("rows");
       devices.forEach((d) => {
         const opt = document.createElement("option");
         opt.value = `${d.entry_id}::${d.device_id}`;
         opt.textContent = `${d.name}${d.fire_tv ? " (Fire TV)" : ""}`;
         sel.appendChild(opt);
       });
-      const mount = () => {
-        inputRow.querySelectorAll("[data-ms-ax-right]").forEach((n) => n.remove());
-        extras.innerHTML = "";
-        const set = createControlSet({
-          field: fld.value,
-          getDevice: async () => {
-            const { devices: list } = await loadMeta();
-            const [eid, did] = String(sel.value || "").split("::");
-            return list.find((d) => d.entry_id === eid && d.device_id === did) || list[0] || null;
-          },
-          getText: () => msg.value,
-          setText: (t) => { msg.value = t; },
-          focusInput: () => msg.focus(),
-        });
-        inputRow.appendChild(set.rightGroup);
-        extras.append(set.drawer, set.status);
+      if (this._config && this._config.device_id) {
+        const found = devices.find((d) => d.device_id === this._config.device_id);
+        if (found) sel.value = `${found.entry_id}::${found.device_id}`;
+      }
+      const getDevice = async () => {
+        const { devices: list } = await loadMeta();
+        const [eid, did] = String(sel.value || "").split("::");
+        return list.find((d) => d.entry_id === eid && d.device_id === did) || list[0] || null;
       };
-      fld.addEventListener("change", mount);
+      const mount = () => {
+        rowsEl.innerHTML = "";
+        const [eid, did] = String(sel.value || "").split("::");
+        const cur = devices.find((d) => d.entry_id === eid && d.device_id === did) || devices[0];
+        const fields = cur && cur.fire_tv
+          ? ["announce", "play_music", "voice_command", "launch_app"]
+          : ["announce", "play_music", "voice_command"];
+        fields.forEach((f) => rowsEl.appendChild(buildUnifiedRow({ field: f, getDevice })));
+      };
+      sel.addEventListener("change", mount);
       mount();
     }
-    getCardSize() { return 3; }
+    getCardSize() { return 4; }
   }
   if (!customElements.get("ms-alexa-announce-card")) {
     customElements.define("ms-alexa-announce-card", MsAlexaAnnounceCard);
@@ -748,17 +696,17 @@
     window.customCards.push({
       type: "ms-alexa-announce-card",
       name: "MS Smart Home — Alexa & Fire TV Controls",
-      description: "Inline right-side search/send buttons, music provider picker & 2-mode voice recorder.",
+      description: "Unified single-row inputs with Mic, 2-mode voice recorder, Music Provider picker, Search & Send.",
     });
   }
 
   let debounce = null;
   const schedule = () => {
     if (debounce) return;
-    debounce = setTimeout(() => { debounce = null; enhanceDeviceRows(); }, 300);
+    debounce = setTimeout(() => { debounce = null; enhanceDeviceRows(); }, 250);
   };
   const mo = new MutationObserver(schedule);
   if (document.body) mo.observe(document.body, { childList: true, subtree: true });
   setInterval(enhanceDeviceRows, 1500);
-  setTimeout(enhanceDeviceRows, 600);
+  setTimeout(enhanceDeviceRows, 500);
 })();
