@@ -23,6 +23,10 @@
 
 ## Release Notes / Changelog
 
+- **v1.9.12** — 3-way **Amazon Alexa & Fire TV** sign-in menu (**Cookie / Redirect URL** working with Passkey & 2FA on real `amazon.in`, **Email + Password + 52-char 2FA App Key**, and **Local LAN Proxy** with restored `alexapy` headers + full diagnostics); live device-fetch verification before saving
+- **v1.9.11** — Fixed premature `maplanding` detection on Amazon email step + LAN sign-in tip
+- **v1.9.10** — Forced IPv4, disabled HTTP/2, added connection retries & longer timeouts in `AlexaProxy`
+- **v1.9.9** — Fixed `code_expired` pairing race + exact active host detection in QR codes
 - **v1.9.4** — Razor-sharp `3×` Retina `Developed by Mukesh` card banner, centered HACS Marketplace header, official icon-only badges (WhatsApp, Telegram, Instagram, Facebook, X, YouTube — no email), and full changelog notes
 - **v1.9.3** — Fixed Amazon Alexa & Fire TV browser login (absolute URL + non-blocking init)
 - **v1.9.2** — Bordered `Developed by Mukesh` banner & official icon-only badges
