@@ -39,6 +39,7 @@ from .const import (
     PROVIDER_TAPO,
     PROVIDER_TUYA,
     PROVIDER_VGUARD,
+    PROVIDER_XIAOMI,
     PROVIDERS,
 )
 from .providers.atomberg import (
@@ -55,6 +56,15 @@ from .providers.alexa import (
     async_alexa_login_with_cookie_or_url,
     async_alexa_verify_login,
 )
+from .providers.xiaomi_home import (
+    XIAOMI_REGIONS,
+    XiaomiAuthError,
+    async_xiaomi_create_qr,
+    async_xiaomi_login,
+    async_xiaomi_poll_qr,
+    parse_xiaomi_token_input,
+)
+from .providers.xiaomi_oauth import pop_oauth_session, register_oauth_session
 from .providers.ms_ip_cam import (
     DEFAULT_HTTP_PORT,
     DEFAULT_RTSP_PATH,
@@ -243,6 +253,8 @@ class MsSmartHomeConfigFlow(SyncSetupSteps, config_entries.ConfigFlow, domain=DO
             return await self.async_step_ezykam()
         if entry_data.get(CONF_PROVIDER) == PROVIDER_ALEXA:
             return await self.async_step_alexa()
+        if entry_data.get(CONF_PROVIDER) == PROVIDER_XIAOMI:
+            return await self.async_step_xiaomi_home()
         return await self.async_step_user()
 
     # ------------------------------------------------------------------ Root Menu
@@ -1374,6 +1386,220 @@ class MsSmartHomeConfigFlow(SyncSetupSteps, config_entries.ConfigFlow, domain=DO
                 vol.Required("password"): pw_sel,
                 vol.Required("region", default=typed.get("region", "amazon.in")): vol.In(list(ALEXA_REGIONS)),
                 vol.Required("otp_secret", default=typed.get("otp_secret", "")): str,
+            }),
+            description_placeholders={"error_detail": detail},
+            errors=errors,
+        )
+
+    # ------------------------------------------------------------------ 13. Xiaomi Home (Mi Home / MIoT)
+
+    async def async_step_xiaomi_home(self, user_input: dict[str, Any] | None = None):
+        """Show Xiaomi sign-in methods: Browser OAuth, QR Code, or ID/Password."""
+        return self.async_show_menu(
+            step_id="xiaomi_home",
+            menu_options=["xiaomi_browser_start", "xiaomi_qr", "xiaomi_password", "xiaomi_token"],
+        )
+
+    async def async_step_xiaomi_browser_start(self, user_input: dict[str, Any] | None = None):
+        """Launch official Xiaomi OAuth 2.0 browser sign-in page."""
+        typed = user_input or {}
+        if user_input is not None:
+            region = str(user_input.get("region") or "in").strip().lower()
+            go2rtc_url = str(user_input.get("go2rtc_url") or "").strip()
+            base_url = ""
+            try:
+                from homeassistant.components.http import current_request
+
+                req = current_request.get()
+                if req is not None:
+                    proto = (req.headers.get("X-Forwarded-Proto") or req.scheme or "https").split(",")[0].strip()
+                    host = (req.headers.get("X-Forwarded-Host") or req.host or "").split(",")[0].strip()
+                    if host:
+                        base_url = f"{proto}://{host}"
+            except Exception:
+                pass
+            if not base_url:
+                base_url = str(
+                    self.hass.config.external_url
+                    or self.hass.config.internal_url
+                    or "http://homeassistant.local:8123"
+                )
+            auth_url = register_oauth_session(self.hass, self.flow_id, region, base_url)
+            self._pending["xiaomi_region"] = region
+            self._pending["xiaomi_go2rtc"] = go2rtc_url
+            self._pending["xiaomi_oauth_url"] = auth_url
+            return await self.async_step_xiaomi_browser()
+        return self.async_show_form(
+            step_id="xiaomi_browser_start",
+            data_schema=vol.Schema({
+                vol.Required("region", default=typed.get("region", "in")): vol.In(XIAOMI_REGIONS),
+                vol.Optional("go2rtc_url", default=typed.get("go2rtc_url", "")): str,
+            }),
+        )
+
+    async def async_step_xiaomi_browser(self, user_input: dict[str, Any] | None = None):
+        auth_url = str(self._pending.get("xiaomi_oauth_url") or "")
+        if user_input is None:
+            return self.async_external_step(step_id="xiaomi_browser", url=auth_url)
+        return self.async_external_step_done(next_step_id="xiaomi_browser_done")
+
+    async def async_step_xiaomi_browser_done(self, user_input: dict[str, Any] | None = None):
+        sess = pop_oauth_session(self.hass, self.flow_id)
+        if not sess or not sess.get("done"):
+            return self.async_abort(reason="cannot_connect")
+        return self.async_show_form(
+            step_id="xiaomi_password",
+            data_schema=vol.Schema({
+                vol.Required("username"): str,
+                vol.Required("password"): (
+                    selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD))
+                    if selector is not None else str
+                ),
+                vol.Required("region", default=self._pending.get("xiaomi_region", "in")): vol.In(XIAOMI_REGIONS),
+                vol.Optional("go2rtc_url", default=self._pending.get("xiaomi_go2rtc", "")): str,
+            }),
+            description_placeholders={"error_detail": "Xiaomi browser sign-in approved! If prompted, confirm your password or use QR Code."},
+        )
+
+    async def async_step_xiaomi_qr(self, user_input: dict[str, Any] | None = None):
+        """QR Code sign-in (scan with Xiaomi Home / Mi Home app)."""
+        errors: dict[str, str] = {}
+        detail = ""
+        region = str((user_input or {}).get("region") or self._pending.get("xiaomi_region") or "in").lower()
+        go2rtc_url = str((user_input or {}).get("go2rtc_url") or self._pending.get("xiaomi_go2rtc") or "").strip()
+        need_new = "xiaomi_qr" not in self._pending
+
+        if user_input is not None and not need_new:
+            try:
+                auth_data = await async_xiaomi_poll_qr(self.hass, self._pending["xiaomi_qr"])
+            except XiaomiAuthError as err:
+                errors["base"] = "xiaomi_auth_failed"
+                detail = str(err)
+                need_new = True
+            else:
+                if auth_data is not None:
+                    if self._reauth_entry is None:
+                        await self.async_set_unique_id(f"{PROVIDER_XIAOMI}_{auth_data['user_id']}_{auth_data['region']}")
+                        self._abort_if_unique_id_configured()
+                    return self._finish_xiaomi_entry(auth_data, go2rtc_url=go2rtc_url)
+                errors["base"] = "qr_pending"
+                detail = "Waiting for approval in Xiaomi Home / Mi Home app. Tap Confirm on your phone, then click Submit."
+
+        if need_new:
+            try:
+                challenge = await async_xiaomi_create_qr(self.hass, region)
+                self._pending["xiaomi_qr"] = challenge
+                self._pending["xiaomi_region"] = region
+                self._pending["xiaomi_go2rtc"] = go2rtc_url
+            except XiaomiAuthError as err:
+                errors["base"] = "xiaomi_auth_failed"
+                detail = str(err)
+                return self.async_abort(reason="cannot_connect")
+
+        qr_url = str((self._pending.get("xiaomi_qr") or {}).get("login_url") or "")
+        qr_field = (
+            selector.QrCodeSelector(
+                config=selector.QrCodeSelectorConfig(
+                    data=qr_url,
+                    scale=6,
+                    error_correction_level=selector.QrErrorCorrectionLevel.MEDIUM,
+                )
+            )
+            if _HAS_QR_SELECTOR and qr_url
+            else str
+        )
+        return self.async_show_form(
+            step_id="xiaomi_qr",
+            data_schema=vol.Schema({
+                vol.Optional("qr_code"): qr_field,
+                vol.Required("region", default=region): vol.In(XIAOMI_REGIONS),
+                vol.Optional("go2rtc_url", default=go2rtc_url): str,
+            }),
+            description_placeholders={"error_detail": detail},
+            errors=errors,
+        )
+
+    def _finish_xiaomi_entry(self, auth_data: dict[str, str], password: str = "", go2rtc_url: str = ""):
+        data = {
+            CONF_PROVIDER: PROVIDER_XIAOMI,
+            **auth_data,
+            "password": password,
+            "go2rtc_url": go2rtc_url.strip(),
+        }
+        if self._reauth_entry is not None:
+            return self.async_update_reload_and_abort(
+                self._reauth_entry,
+                data={**self._reauth_entry.data, **data},
+            )
+        return self.async_create_entry(
+            title=f"Xiaomi Home ({auth_data.get('region', 'in').upper()} • {auth_data.get('username', auth_data['user_id'])})",
+            data=data,
+        )
+
+    async def async_step_xiaomi_password(self, user_input: dict[str, Any] | None = None):
+        errors: dict[str, str] = {}
+        detail = ""
+        typed = user_input or {}
+        if user_input is not None:
+            username = str(user_input.get("username") or "").strip()
+            password = str(user_input.get("password") or "")
+            region = str(user_input.get("region") or "in").strip().lower()
+            go2rtc_url = str(user_input.get("go2rtc_url") or "").strip()
+            try:
+                auth_data = await async_xiaomi_login(self.hass, username, password, region)
+            except XiaomiAuthError as err:
+                _LOGGER.warning("Xiaomi password login failed: %s", err)
+                errors["base"] = "xiaomi_auth_failed"
+                detail = str(err)
+            else:
+                if self._reauth_entry is None:
+                    await self.async_set_unique_id(f"{PROVIDER_XIAOMI}_{auth_data['user_id']}_{auth_data['region']}")
+                    self._abort_if_unique_id_configured()
+                return self._finish_xiaomi_entry(auth_data, password=password, go2rtc_url=go2rtc_url)
+        pw_sel = (
+            selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD))
+            if selector is not None else str
+        )
+        return self.async_show_form(
+            step_id="xiaomi_password",
+            data_schema=vol.Schema({
+                vol.Required("username", default=typed.get("username", "")): str,
+                vol.Required("password"): pw_sel,
+                vol.Required("region", default=typed.get("region", "in")): vol.In(XIAOMI_REGIONS),
+                vol.Optional("go2rtc_url", default=typed.get("go2rtc_url", "")): str,
+            }),
+            description_placeholders={"error_detail": detail},
+            errors=errors,
+        )
+
+    async def async_step_xiaomi_token(self, user_input: dict[str, Any] | None = None):
+        errors: dict[str, str] = {}
+        detail = ""
+        typed = user_input or {}
+        if user_input is not None:
+            raw = str(user_input.get("token_json") or "").strip()
+            region = str(user_input.get("region") or "in").strip().lower()
+            go2rtc_url = str(user_input.get("go2rtc_url") or "").strip()
+            try:
+                auth_data = parse_xiaomi_token_input(raw, default_region=region)
+            except XiaomiAuthError as err:
+                errors["base"] = "xiaomi_auth_failed"
+                detail = str(err)
+            else:
+                if self._reauth_entry is None:
+                    await self.async_set_unique_id(f"{PROVIDER_XIAOMI}_{auth_data['user_id']}_{auth_data['region']}")
+                    self._abort_if_unique_id_configured()
+                return self._finish_xiaomi_entry(auth_data, go2rtc_url=go2rtc_url)
+        txt_sel = (
+            selector.TextSelector(selector.TextSelectorConfig(multiline=True))
+            if selector is not None else str
+        )
+        return self.async_show_form(
+            step_id="xiaomi_token",
+            data_schema=vol.Schema({
+                vol.Required("region", default=typed.get("region", "in")): vol.In(XIAOMI_REGIONS),
+                vol.Required("token_json"): txt_sel,
+                vol.Optional("go2rtc_url", default=typed.get("go2rtc_url", "")): str,
             }),
             description_placeholders={"error_detail": detail},
             errors=errors,

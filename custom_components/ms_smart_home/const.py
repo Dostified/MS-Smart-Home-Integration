@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 DOMAIN = "ms_smart_home"
-SW_VERSION = "1.9.18"
+SW_VERSION = "1.9.19"
 
 CONF_PROVIDER = "provider"
 
@@ -20,6 +20,7 @@ PROVIDER_ATOMBERG = "atomberg"
 PROVIDER_EVOLVIOT = "evolviot"
 PROVIDER_MIRAIE = "miraie"
 PROVIDER_ALEXA = "alexa"
+PROVIDER_XIAOMI = "xiaomi_home"
 PROVIDER_HA_SYNC = "ha_sync"
 
 PROVIDERS: dict[str, str] = {
@@ -35,6 +36,7 @@ PROVIDERS: dict[str, str] = {
     PROVIDER_EVOLVIOT: "EvolvIoT",
     PROVIDER_MIRAIE: "Panasonic MirAIe",
     PROVIDER_ALEXA: "Amazon Alexa & Fire TV",
+    PROVIDER_XIAOMI: "Xiaomi Home (Mi Home / MIoT)",
     PROVIDER_HA_SYNC: "Home Assistant Sync (Multi-Home Mesh & App)",
 }
 
