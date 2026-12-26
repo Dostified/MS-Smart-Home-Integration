@@ -138,6 +138,8 @@ class AlexaDevicesView(HomeAssistantView):
         self._hass = hass
 
     async def get(self, request: web.Request) -> web.Response:
+        from .alexa import MUSIC_PROVIDERS
+
         devices: list[dict[str, Any]] = []
         for entry_id, coord in _find_alexa_coordinators(self._hass):
             for dev_id, dev in (coord.data or {}).items():
@@ -149,10 +151,16 @@ class AlexaDevicesView(HomeAssistantView):
                         "model": dev.model,
                         "online": bool(dev.online),
                         "fire_tv": bool((dev.extra_attributes or {}).get("fire_tv")),
+                        "music_provider": getattr(coord, "_music_provider", {}).get(dev_id, ""),
                     }
                 )
         devices.sort(key=lambda d: str(d.get("name") or "").lower())
-        return web.json_response({"devices": devices})
+        return web.json_response(
+            {
+                "devices": devices,
+                "music_providers": [{"id": pid, "label": label} for pid, label in MUSIC_PROVIDERS],
+            }
+        )
 
 
 class AlexaAnnounceView(HomeAssistantView):
@@ -192,14 +200,16 @@ class AlexaAnnounceView(HomeAssistantView):
         if coord is None or not device_id or device_id not in (coord.data or {}):
             return web.json_response({"ok": False, "error": "Alexa / Fire TV device not found."}, status=404)
 
-        # Non-announcement voice/text fields (Play Music, Launch App, Voice Command)
+        # Non-announcement voice/text fields (Play Music with provider, Launch App, Voice Command)
         if field != "announce":
             text = (message or transcript).strip()
+            provider = str(body.get("provider") or "").strip().upper()
             if not text:
-                return web.json_response({"ok": False, "error": "Enter text or tap Record first."}, status=400)
-            ok = await coord.async_send_text_action(device_id, field, text)
+                return web.json_response({"ok": False, "error": "Enter text or speak first."}, status=400)
+            ok = await coord.async_send_text_action(device_id, field, text, provider=provider)
+            prov_suffix = f" on {provider.replace('_', ' ').title()}" if (field == "play_music" and provider) else ""
             labels = {
-                "play_music": f'Playing / searching "{text}"!',
+                "play_music": f'Playing "{text}"{prov_suffix}!',
                 "launch_app": f'Opening "{text}"!',
                 "voice_command": f'Sent command "{text}"!',
             }
