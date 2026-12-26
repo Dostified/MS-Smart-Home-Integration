@@ -23,6 +23,7 @@
 
 ## Release Notes / Changelog
 
+- **v1.9.21** — Completed real **Xiaomi OAuth 2.0 token exchange** (`https://ha.api.io.mi.com/app/v2/ha/oauth/get_token` with `X-Client-BizId: haapi`, `X-Client-AppId`, `Bearer` `/app/v2` calls + `/home/device_list_page` fallback) + **Finish Browser Sign-In (Paste Redirect URL)** menu option & fallback for custom domains (e.g. `redmi.dostified.com`); also updated `MsSmartHomeClimate` to non-deprecated `native_*` temperature properties (removes all 3 HA 2027.11 warnings)
 - **v1.9.20** — Fixed **Xiaomi Official Browser Sign-In** `wrong URL` error by matching `XiaoMi/ha_xiaomi_home`'s exact whitelisted OAuth `redirect_uri` format (`http://homeassistant.local:8123/api/webhook/...`) using Home Assistant's native webhook registry
 - **v1.9.19** — Added **Xiaomi Home (Mi Home / MIoT-Spec-V2)** provider built from scratch (`xiaomi_home`): Email/Phone + Password or Token JSON sign-in, dynamic MIoT-Spec-V2 discovery across lights/fans/plugs/ACs/purifiers/sensors/cameras, RC4-signed Xiaomi Cloud API, and optional `go2rtc` / RTSP camera streaming
 - **v1.9.18** — **Root-cause fix** so the unified inline **Mic / Provider / Search / Send** buttons **actually appear inside every Alexa & Fire TV input box** on Home Assistant's Controls page (fixed silent `document.appendChild(style)` `HierarchyRequestError` crash + added `.config` / `._config` / `label` attribute detection while keeping all `v1.9.17` sensors & controls intact)
