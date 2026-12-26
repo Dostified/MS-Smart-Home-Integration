@@ -100,6 +100,21 @@ _OAUTH_ASSOC_HANDLE = "amzn_dp_project_dee_ios"
 # Device families/types known to represent Fire TV hardware
 _FIRE_TV_HINTS = ("fire tv", "aft", "stick", "cube", "television", "tv")
 
+_DEFAULT_ALARM_SOUNDS: tuple[str, ...] = (
+    "Simple Alarm",
+    "Grand Tour",
+    "Adrenaline",
+    "Countertop",
+    "Buzzer",
+    "Chimes",
+    "Echo",
+    "Focus",
+    "Glacier",
+    "Pulse",
+    "Sunrise",
+    "Woodland",
+)
+
 MUSIC_PROVIDERS: tuple[tuple[str, str], ...] = (
     ("", "Default (Alexa)"),
     ("AMAZON_MUSIC", "Amazon Music"),
@@ -1026,6 +1041,16 @@ class AlexaCoordinator(ProviderCoordinator):
         self._last_state: dict[str, dict[str, Any]] = {}
         self._last_text: dict[tuple[str, str], str] = {}
         self._music_provider: dict[str, str] = {}
+        self._extra_poll_ts: float = 0.0
+        self._dnd_map: dict[str, bool] = {}
+        self._notif_summary: dict[str, dict[str, str]] = {}
+        self._alarm_vol_map: dict[str, int] = {}
+        self._alarm_sound_map: dict[str, str] = {}
+        self._ascending_map: dict[str, bool] = {}
+        self._kids_map: dict[str, bool] = {}
+        self._temp_map: dict[str, float | None] = {}
+        self._repeat_map: dict[str, bool] = {}
+        self._shuffle_map: dict[str, bool] = {}
 
     def _ensure_http(self) -> httpx.AsyncClient:
         if self._http is None or self._http.is_closed:
@@ -1175,11 +1200,96 @@ class AlexaCoordinator(ProviderCoordinator):
             _LOGGER.debug("Alexa state fetch skipped for %s: %s", serial, err)
         return None
 
+    async def _refresh_extra_alexa_states(self, raw_list: list[dict[str, Any]]) -> None:
+        """Best-effort fetch of DND, alarms, reminders, timers, notification volume, and temperature."""
+        now = time.time()
+        if now - self._extra_poll_ts < 60.0 and self._extra_poll_ts > 0:
+            return
+        self._extra_poll_ts = now
+        client = self._ensure_http()
+        headers = _build_api_headers(self._region, self._csrf)
+
+        # 1. Do Not Disturb status across all devices
+        try:
+            r = await client.get(f"https://alexa.{self._region}/api/dnd/device-status-list", headers=headers)
+            if r.status_code == 200 and "json" in (r.headers.get("content-type") or "").lower():
+                for entry in r.json().get("doNotDisturbDeviceStatusList") or []:
+                    sn = str(entry.get("deviceSerialNumber") or "")
+                    if sn:
+                        self._dnd_map[sn] = bool(entry.get("enabled", False))
+        except Exception as err:
+            _LOGGER.debug("Alexa DND fetch skipped: %s", err)
+
+        # 2. Next Alarm / Next Reminder / Next Timer
+        try:
+            r = await client.get(f"https://alexa.{self._region}/api/notifications?cached=false", headers=headers)
+            if r.status_code == 200 and "json" in (r.headers.get("content-type") or "").lower():
+                grouped: dict[str, dict[str, list[str]]] = {}
+                for n in r.json().get("notifications") or []:
+                    if str(n.get("status") or "").upper() != "ON":
+                        continue
+                    sn = str(n.get("deviceSerialNumber") or "")
+                    ntype = str(n.get("type") or "").lower()
+                    if not sn:
+                        continue
+                    val = str(
+                        n.get("dateAndTime")
+                        or n.get("originalDate")
+                        or n.get("originalTime")
+                        or n.get("remainingTime")
+                        or ""
+                    ).strip()
+                    if not val:
+                        continue
+                    bucket = grouped.setdefault(sn, {})
+                    bucket.setdefault(ntype, []).append(val)
+                for sn, bucket in grouped.items():
+                    self._notif_summary[sn] = {
+                        "alarm": min(bucket.get("alarm", []), default=""),
+                        "reminder": min(bucket.get("reminder", []), default=""),
+                        "timer": min(bucket.get("timer", []), default=""),
+                    }
+                for item in raw_list:
+                    sn = str(item.get("serialNumber") or "")
+                    if sn and sn not in grouped:
+                        self._notif_summary[sn] = {"alarm": "", "reminder": "", "timer": ""}
+        except Exception as err:
+            _LOGGER.debug("Alexa notifications fetch skipped: %s", err)
+
+        # 3. Alarm & notification volume per device
+        try:
+            r = await client.get(f"https://alexa.{self._region}/api/device-notification-state", headers=headers)
+            if r.status_code == 200 and "json" in (r.headers.get("content-type") or "").lower():
+                for entry in r.json().get("deviceNotificationStates") or []:
+                    sn = str(entry.get("deviceSerialNumber") or "")
+                    vol = entry.get("volumeLevel")
+                    if sn and vol is not None:
+                        try:
+                            self._alarm_vol_map[sn] = max(0, min(100, int(round(float(vol)))))
+                        except (TypeError, ValueError):
+                            pass
+                    if sn and "ascendingAlarm" in entry:
+                        self._ascending_map[sn] = bool(entry.get("ascendingAlarm"))
+        except Exception as err:
+            _LOGGER.debug("Alexa notification volume fetch skipped: %s", err)
+
+        # 4. Device preferences (Amazon Kids)
+        try:
+            r = await client.get(f"https://alexa.{self._region}/api/device-preferences", headers=headers)
+            if r.status_code == 200 and "json" in (r.headers.get("content-type") or "").lower():
+                for entry in r.json().get("devicePreferences") or []:
+                    sn = str(entry.get("deviceSerialNumber") or "")
+                    if sn and "freeTimeEnabled" in entry:
+                        self._kids_map[sn] = bool(entry.get("freeTimeEnabled"))
+        except Exception as err:
+            _LOGGER.debug("Alexa device preferences fetch skipped: %s", err)
+
     async def _async_update_data(self) -> dict[str, DeviceRecord]:
         from alexapy import AlexaAPI
 
         raw_list = await self._fetch_devices_raw()
         login = await self._build_alexapy_login()
+        await self._refresh_extra_alexa_states(raw_list)
 
         records: dict[str, DeviceRecord] = {}
         for item in raw_list:
@@ -1256,6 +1366,99 @@ class AlexaCoordinator(ProviderCoordinator):
                     value=muted,
                     icon="mdi:volume-off" if muted else "mdi:volume-high",
                 ),
+                "do_not_disturb": ControlSpec(
+                    key="do_not_disturb",
+                    name="Do Not Disturb",
+                    platform="switch",
+                    value=bool(self._dnd_map.get(serial, False)),
+                    icon="mdi:minus-circle-off",
+                ),
+                "repeat": ControlSpec(
+                    key="repeat",
+                    name="Repeat",
+                    platform="switch",
+                    value=bool(self._repeat_map.get(serial, False)),
+                    icon="mdi:repeat",
+                ),
+                "shuffle": ControlSpec(
+                    key="shuffle",
+                    name="Shuffle",
+                    platform="switch",
+                    value=bool(self._shuffle_map.get(serial, False)),
+                    icon="mdi:shuffle",
+                ),
+                "alarm_volume": ControlSpec(
+                    key="alarm_volume",
+                    name="Alarm and Notification Volume",
+                    platform="number",
+                    value=int(self._alarm_vol_map.get(serial, 50)),
+                    icon="mdi:alarm-note",
+                    unit="%",
+                    min_value=0,
+                    max_value=100,
+                    step=1,
+                    entity_category="config",
+                ),
+                "alarm_sound": ControlSpec(
+                    key="alarm_sound",
+                    name="Alarm Sound",
+                    platform="select",
+                    value=self._alarm_sound_map.get(serial, _DEFAULT_ALARM_SOUNDS[0]),
+                    options=list(_DEFAULT_ALARM_SOUNDS),
+                    icon="mdi:alarm-check",
+                    entity_category="config",
+                ),
+                "amazon_kids": ControlSpec(
+                    key="amazon_kids",
+                    name="Amazon Kids",
+                    platform="switch",
+                    value=bool(self._kids_map.get(serial, False)),
+                    icon="mdi:account-child",
+                    entity_category="config",
+                ),
+                "ascending_alarm": ControlSpec(
+                    key="ascending_alarm",
+                    name="Ascending Alarm",
+                    platform="switch",
+                    value=bool(self._ascending_map.get(serial, True)),
+                    icon="mdi:alarm-plus",
+                    entity_category="config",
+                ),
+                "restart": ControlSpec(
+                    key="restart",
+                    name="Restart",
+                    platform="button",
+                    icon="mdi:restart",
+                    entity_category="config",
+                ),
+                "next_alarm": ControlSpec(
+                    key="next_alarm",
+                    name="Next Alarm",
+                    platform="sensor",
+                    value=(self._notif_summary.get(serial) or {}).get("alarm") or "None",
+                    icon="mdi:alarm",
+                ),
+                "next_reminder": ControlSpec(
+                    key="next_reminder",
+                    name="Next Reminder",
+                    platform="sensor",
+                    value=(self._notif_summary.get(serial) or {}).get("reminder") or "None",
+                    icon="mdi:hand-pointing-up",
+                ),
+                "next_timer": ControlSpec(
+                    key="next_timer",
+                    name="Next Timer",
+                    platform="sensor",
+                    value=(self._notif_summary.get(serial) or {}).get("timer") or "None",
+                    icon="mdi:timer-outline",
+                ),
+                "amazon_kids_state": ControlSpec(
+                    key="amazon_kids_state",
+                    name="Amazon Kids Status",
+                    platform="sensor",
+                    value="On" if self._kids_map.get(serial, False) else "Off",
+                    icon="mdi:account-child",
+                ),
                 "volume_up": ControlSpec(
                     key="volume_up",
                     name="Volume Up",
@@ -1306,6 +1509,16 @@ class AlexaCoordinator(ProviderCoordinator):
                     icon="mdi:phone-in-talk",
                 )
 
+            if serial in self._temp_map and self._temp_map[serial] is not None:
+                controls["temperature"] = ControlSpec(
+                    key="temperature",
+                    name="Temperature",
+                    platform="sensor",
+                    value=self._temp_map[serial],
+                    unit="°C",
+                    device_class="temperature",
+                    icon="mdi:thermometer",
+                )
             records[serial] = DeviceRecord(
                 device_id=serial,
                 name=name,
@@ -1313,7 +1526,13 @@ class AlexaCoordinator(ProviderCoordinator):
                 model="Fire TV" if fire_tv else f"Echo ({family})",
                 online=online,
                 controls=controls,
-                extra_attributes={"serial": serial, "region": self._region, "fire_tv": fire_tv},
+                sw_version=str(item.get("softwareVersion") or "") or None,
+                extra_attributes={
+                    "serial": serial,
+                    "region": self._region,
+                    "fire_tv": fire_tv,
+                    "firmware": item.get("softwareVersion") or "",
+                },
             )
 
         return records
@@ -1358,6 +1577,64 @@ class AlexaCoordinator(ProviderCoordinator):
                     volume=0 if muted else max(10, int(state.get("volume_pct") or 40)),
                 )
                 state["muted"] = muted
+            elif key == "do_not_disturb":
+                enabled = bool(value)
+                dev_type = str(raw.get("deviceType") or "")
+                client = self._ensure_http()
+                await client.put(
+                    f"https://alexa.{self._region}/api/dnd/status",
+                    headers=_build_api_headers(self._region, self._csrf),
+                    json={"deviceSerialNumber": device_id, "deviceType": dev_type, "enabled": enabled},
+                )
+                self._dnd_map[device_id] = enabled
+            elif key == "repeat":
+                enabled = bool(value)
+                if hasattr(api, "repeat"):
+                    await api.repeat(enabled)
+                else:
+                    await _async_run_voice(api, "repeat on" if enabled else "repeat off")
+                self._repeat_map[device_id] = enabled
+            elif key == "shuffle":
+                enabled = bool(value)
+                if hasattr(api, "shuffle"):
+                    await api.shuffle(enabled)
+                else:
+                    await _async_run_voice(api, "shuffle on" if enabled else "shuffle off")
+                self._shuffle_map[device_id] = enabled
+            elif key == "alarm_volume":
+                pct = max(0, min(100, int(round(float(value)))))
+                dev_type = str(raw.get("deviceType") or "")
+                client = self._ensure_http()
+                await client.put(
+                    f"https://alexa.{self._region}/api/device-notification-state/{dev_type}/{device_id}",
+                    headers=_build_api_headers(self._region, self._csrf),
+                    json={"deviceSerialNumber": device_id, "deviceType": dev_type, "volumeLevel": pct},
+                )
+                self._alarm_vol_map[device_id] = pct
+            elif key == "alarm_sound":
+                choice = str(value or "").strip()
+                if choice:
+                    self._alarm_sound_map[device_id] = choice
+                    await _async_run_voice(api, f"set my alarm sound to {choice}")
+            elif key == "amazon_kids":
+                enabled = bool(value)
+                self._kids_map[device_id] = enabled
+                await _async_run_voice(api, "turn on amazon kids" if enabled else "turn off amazon kids")
+            elif key == "ascending_alarm":
+                enabled = bool(value)
+                self._ascending_map[device_id] = enabled
+                dev_type = str(raw.get("deviceType") or "")
+                client = self._ensure_http()
+                await client.put(
+                    f"https://alexa.{self._region}/api/device-notification-state/{dev_type}/{device_id}",
+                    headers=_build_api_headers(self._region, self._csrf),
+                    json={"deviceSerialNumber": device_id, "deviceType": dev_type, "ascendingAlarm": enabled},
+                )
+            elif key == "restart":
+                if hasattr(api, "reboot"):
+                    await api.reboot()
+                else:
+                    await _async_run_voice(api, "restart")
             elif key == "media_play":
                 await api.play()
                 state["state"] = "playing"
