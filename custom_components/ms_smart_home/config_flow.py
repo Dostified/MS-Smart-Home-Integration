@@ -64,7 +64,7 @@ from .providers.xiaomi_home import (
     async_xiaomi_poll_qr,
     parse_xiaomi_token_input,
 )
-from .providers.xiaomi_oauth import pop_oauth_session, register_oauth_session
+from .providers.xiaomi_oauth import async_exchange_oauth_code, pop_oauth_session, register_oauth_session
 from .providers.ms_ip_cam import (
     DEFAULT_HTTP_PORT,
     DEFAULT_RTSP_PATH,
@@ -1394,10 +1394,10 @@ class MsSmartHomeConfigFlow(SyncSetupSteps, config_entries.ConfigFlow, domain=DO
     # ------------------------------------------------------------------ 13. Xiaomi Home (Mi Home / MIoT)
 
     async def async_step_xiaomi_home(self, user_input: dict[str, Any] | None = None):
-        """Show Xiaomi sign-in methods: Browser OAuth, QR Code, or ID/Password."""
+        """Show Xiaomi sign-in methods: Browser OAuth, Paste Redirect URL, QR Code, or ID/Password."""
         return self.async_show_menu(
             step_id="xiaomi_home",
-            menu_options=["xiaomi_browser_start", "xiaomi_qr", "xiaomi_password", "xiaomi_token"],
+            menu_options=["xiaomi_browser_start", "xiaomi_browser_paste", "xiaomi_qr", "xiaomi_password", "xiaomi_token"],
         )
 
     async def async_step_xiaomi_browser_start(self, user_input: dict[str, Any] | None = None):
@@ -1445,20 +1445,79 @@ class MsSmartHomeConfigFlow(SyncSetupSteps, config_entries.ConfigFlow, domain=DO
 
     async def async_step_xiaomi_browser_done(self, user_input: dict[str, Any] | None = None):
         sess = pop_oauth_session(self.hass, self.flow_id)
-        if not sess or not sess.get("done"):
-            return self.async_abort(reason="cannot_connect")
+        region = str(self._pending.get("xiaomi_region") or (sess or {}).get("region") or "in").lower()
+        go2rtc_url = str(self._pending.get("xiaomi_go2rtc") or "").strip()
+        redirect_uri = str((sess or {}).get("redirect_uri") or "http://homeassistant.local:8123")
+        self._pending["xiaomi_redirect_uri"] = redirect_uri
+        code = str((sess or {}).get("code") or "").strip()
+        if not sess or not sess.get("done") or not code:
+            return await self.async_step_xiaomi_browser_paste()
+        try:
+            auth_data = await async_exchange_oauth_code(
+                self.hass,
+                code=code,
+                redirect_uri=redirect_uri,
+                region=region,
+            )
+        except Exception as err:
+            _LOGGER.warning("Xiaomi OAuth token exchange failed: %s", err)
+            return await self.async_step_xiaomi_browser_paste(
+                error_detail=f"OAuth exchange failed ({err}). Paste the full redirect URL or try QR Code."
+            )
+        if self._reauth_entry is None:
+            await self.async_set_unique_id(f"{PROVIDER_XIAOMI}_{auth_data['user_id']}_{auth_data['region']}")
+            self._abort_if_unique_id_configured()
+        return self._finish_xiaomi_entry(auth_data, go2rtc_url=go2rtc_url)
+
+    async def async_step_xiaomi_browser_paste(
+        self,
+        user_input: dict[str, Any] | None = None,
+        error_detail: str = "",
+    ):
+        """Fallback when accessing HA via a custom domain (e.g. redmi.dostified.com): paste the redirected URL."""
+        errors: dict[str, str] = {}
+        detail = error_detail
+        region = str(self._pending.get("xiaomi_region") or "in").lower()
+        go2rtc_url = str(self._pending.get("xiaomi_go2rtc") or "").strip()
+        redirect_uri = str(self._pending.get("xiaomi_redirect_uri") or "http://homeassistant.local:8123")
+        if user_input is not None:
+            raw = str(user_input.get("redirect_url") or "").strip()
+            from urllib.parse import parse_qs, urlsplit
+
+            parsed = urlsplit(raw)
+            qs = parse_qs(parsed.query)
+            code = (qs.get("code") or [""])[0].strip() or (raw if "http" not in raw and len(raw) > 8 else "")
+            if parsed.scheme and parsed.netloc and parsed.path:
+                redirect_uri = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+            if user_input.get("region"):
+                region = str(user_input["region"]).strip().lower()
+            if not code:
+                errors["base"] = "xiaomi_auth_failed"
+                detail = "Could not find ?code=... in the pasted URL. Copy the entire URL from your browser address bar."
+            else:
+                try:
+                    auth_data = await async_exchange_oauth_code(
+                        self.hass,
+                        code=code,
+                        redirect_uri=redirect_uri,
+                        region=region,
+                    )
+                except Exception as err:
+                    errors["base"] = "xiaomi_auth_failed"
+                    detail = f"Xiaomi OAuth exchange failed: {err}"
+                else:
+                    if self._reauth_entry is None:
+                        await self.async_set_unique_id(f"{PROVIDER_XIAOMI}_{auth_data['user_id']}_{auth_data['region']}")
+                        self._abort_if_unique_id_configured()
+                    return self._finish_xiaomi_entry(auth_data, go2rtc_url=go2rtc_url)
         return self.async_show_form(
-            step_id="xiaomi_password",
+            step_id="xiaomi_browser_paste",
             data_schema=vol.Schema({
-                vol.Required("username"): str,
-                vol.Required("password"): (
-                    selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD))
-                    if selector is not None else str
-                ),
-                vol.Required("region", default=self._pending.get("xiaomi_region", "in")): vol.In(XIAOMI_REGIONS),
-                vol.Optional("go2rtc_url", default=self._pending.get("xiaomi_go2rtc", "")): str,
+                vol.Required("redirect_url"): str,
+                vol.Required("region", default=region): vol.In(XIAOMI_REGIONS),
             }),
-            description_placeholders={"error_detail": "Xiaomi browser sign-in approved! If prompted, confirm your password or use QR Code."},
+            description_placeholders={"error_detail": detail},
+            errors=errors,
         )
 
     async def async_step_xiaomi_qr(self, user_input: dict[str, Any] | None = None):
