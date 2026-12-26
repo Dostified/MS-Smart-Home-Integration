@@ -17,6 +17,7 @@
           "evolviot": "EvolvIoT",
           "miraie": "Panasonic MirAIe",
           "alexa": "Amazon Alexa & Fire TV",
+          "xiaomi_home": "Xiaomi Home (Mi Home / MIoT)",
           "ha_sync": "Home Assistant Sync (Multi-Home Mesh & App)"
         }
       },
@@ -229,6 +230,56 @@
           "otp_secret": "52-character 2FA Authenticator Secret Key"
         }
       },
+      "xiaomi_home": {
+        "title": "Xiaomi Home (Mi Home / MIoT)",
+        "description": "Connect your Xiaomi / Mijia smart home devices and cameras using MIoT-Spec-V2.",
+        "menu_options": {
+          "xiaomi_browser_start": "Sign in with Official Xiaomi Browser Page",
+          "xiaomi_qr": "Scan QR Code (Xiaomi Home / Mi Home App)",
+          "xiaomi_password": "Xiaomi User ID / Email / Phone + Password",
+          "xiaomi_token": "Paste Xiaomi Token JSON (2FA / Passkey)"
+        }
+      },
+      "xiaomi_browser_start": {
+        "title": "Xiaomi Official Browser Sign-In",
+        "description": "Select your Xiaomi server region and click **Submit** to open the official Xiaomi sign-in page in your browser.",
+        "data": {
+          "region": "Xiaomi Region / Server",
+          "go2rtc_url": "Optional go2rtc RTSP Base URL (for cameras)"
+        }
+      },
+      "xiaomi_browser": {
+        "title": "Sign in to Xiaomi",
+        "description": "Complete sign-in on the official Xiaomi page. You will be returned to Home Assistant automatically."
+      },
+      "xiaomi_qr": {
+        "title": "Scan Xiaomi Login QR Code",
+        "description": "Open the **Xiaomi Home / Mi Home** app → **Profile → Scan**, scan the QR code below, tap **Confirm**, then click **Submit**.\n\n{error_detail}",
+        "data": {
+          "qr_code": "Scan with Xiaomi Home app",
+          "region": "Xiaomi Region / Server",
+          "go2rtc_url": "Optional go2rtc RTSP Base URL (for cameras)"
+        }
+      },
+      "xiaomi_password": {
+        "title": "Xiaomi Account Login",
+        "description": "Sign in with your Xiaomi / Mi Home account. Optional: enter your local **go2rtc** RTSP base URL (e.g. `rtsp://192.168.1.10:8554`) for live Xiaomi P2P camera video.\n\n{error_detail}",
+        "data": {
+          "username": "Xiaomi Email, Phone, or Mi ID",
+          "password": "Password",
+          "region": "Xiaomi Region / Server",
+          "go2rtc_url": "Optional go2rtc RTSP Base URL (for cameras)"
+        }
+      },
+      "xiaomi_token": {
+        "title": "Xiaomi Token JSON Login",
+        "description": "Paste a JSON object with `userId`, `serviceToken`, and `ssecurity` (works with 2FA / Passkey accounts).\n\n{error_detail}",
+        "data": {
+          "region": "Xiaomi Region / Server",
+          "token_json": "Xiaomi Token JSON",
+          "go2rtc_url": "Optional go2rtc RTSP Base URL (for cameras)"
+        }
+      },
       "ha_sync": {
         "title": "Home Assistant Sync & Mobile App",
         "description": "[![WhatsApp](https://img.shields.io/badge/WhatsApp-1fa855?style=flat-square&logo=whatsapp&logoColor=white)](https://whatsapp.com/channel/0029Va8zuwILCoX7PJQRD71K) [![Telegram](https://img.shields.io/badge/Telegram-1e96c8?style=flat-square&logo=telegram&logoColor=white)](https://t.me/Dostified) [![Instagram](https://img.shields.io/badge/Instagram-E4405F?style=flat-square&logo=instagram&logoColor=white)](https://www.instagram.com/Dostified) [![Facebook](https://img.shields.io/badge/Facebook-1877F2?style=flat-square&logo=facebook&logoColor=white)](https://www.facebook.com/Dostified) [![X](https://img.shields.io/badge/X-000000?style=flat-square&logo=x&logoColor=white)](https://twitter.com/dostified) [![YouTube](https://img.shields.io/badge/YouTube-FF0000?style=flat-square&logo=youtube&logoColor=white)](https://youtube.com/@Dostified)\n\nLink multiple Home Assistant homes into a resilient peer-to-peer mesh (if any home goes offline, the remaining homes keep talking directly), or pair the MS Smart Home mobile/desktop app.",
@@ -321,6 +372,7 @@
       "cannot_connect": "Could not connect. Verify the device/service is reachable and try again.",
       "invalid_auth": "Invalid credentials or verification code.",
       "alexa_auth_failed": "Amazon sign-in did not complete — see the exact reason shown above.",
+      "xiaomi_auth_failed": "Xiaomi Home sign-in failed — see the exact reason shown above.",
       "qubo_login_limit": "Qubo login limit reached (ERR_SM_050). Open Qubo app → Settings → Logged In Devices, sign out an old device, and retry.",
       "qubo_otp_limit": "Qubo OTP verification limit exhausted (ERR_SM_059). Wait 60 minutes or sign in with Email & Password.",
       "tapo_account_locked": "TP-Link account is temporarily locked due to too many failed attempts. Wait and retry.",
