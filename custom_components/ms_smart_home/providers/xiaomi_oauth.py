@@ -1,61 +1,132 @@
-"""Official Xiaomi OAuth 2.0 browser sign-in callback for Home Assistant.
+"""Official Xiaomi OAuth 2.0 browser sign-in matching ``XiaoMi/ha_xiaomi_home``.
 
-Redirects the user to Xiaomi's official ``https://account.xiaomi.com/oauth2/authorize``
-page, receives the authorization code at ``/api/ms_smart_home/xiaomi_oauth/{flow_id}``,
-and automatically returns to the Home Assistant config flow.
+Xiaomi's public Home Assistant OAuth app (``client_id=2882303761520251711``) strictly
+whitelists ``http://homeassistant.local:8123/api/webhook/...`` as its ``redirect_uri``.
+Using any custom domain (like ``https://redmi.dostified.com/api/ms_smart_home/...``) makes
+Xiaomi reject the request with a "wrong URL" error.
+
+This module registers a Home Assistant webhook matching that exact official format and
+also keeps a fallback endpoint at ``/api/ms_smart_home/xiaomi_oauth/{flow_id}``.
 """
 
 from __future__ import annotations
 
 import logging
+import secrets
 from typing import Any
 from urllib.parse import urlencode
 
-from aiohttp import ClientTimeout, web
+from aiohttp import web
+from homeassistant.components import webhook as ha_webhook
 from homeassistant.components.http import HomeAssistantView
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
+
+from ..const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
 DATA_OAUTH_VIEW = "ms_smart_home_xiaomi_oauth_view"
 DATA_OAUTH_SESSIONS = "ms_smart_home_xiaomi_oauth_sessions"
 OAUTH_PATH = "/api/ms_smart_home/xiaomi_oauth"
-# Xiaomi Home Assistant public OAuth client id
+# Official Xiaomi Home Assistant public OAuth app ID & registered redirect origin
 XIAOMI_OAUTH_CLIENT_ID = "2882303761520251711"
+OFFICIAL_REDIRECT_BASE = "http://homeassistant.local:8123"
 
 
-def _ensure_view(hass: HomeAssistant) -> None:
+def _ensure_fallback_view(hass: HomeAssistant) -> None:
     if DATA_OAUTH_VIEW not in hass.data:
         hass.data[DATA_OAUTH_VIEW] = True
         hass.http.register_view(XiaomiOAuthCallbackView(hass))
+
+
+def _make_webhook_handler(hass: HomeAssistant, flow_id: str):
+    async def _handle(hass_obj: HomeAssistant, webhook_id: str, request: web.Request) -> web.Response:
+        return await _process_callback(hass_obj, flow_id, request)
+
+    return _handle
+
+
+async def _process_callback(hass: HomeAssistant, flow_id: str, request: web.Request) -> web.Response:
+    session = hass.data.get(DATA_OAUTH_SESSIONS, {}).get(flow_id)
+    if session is None:
+        return web.Response(
+            text=_html(
+                "Session Expired",
+                "This Xiaomi sign-in link has expired. Return to Home Assistant and try again.",
+            ),
+            content_type="text/html",
+            status=404,
+        )
+    code = str(request.query.get("code") or "").strip()
+    err = str(request.query.get("error_description") or request.query.get("error") or "").strip()
+    if not code:
+        session["error"] = err or "Xiaomi did not return an authorization code."
+        return web.Response(
+            text=_html("Sign-In Not Completed", session["error"]),
+            content_type="text/html",
+            status=400,
+        )
+    session["code"] = code
+    session["done"] = True
+
+    async def _resume() -> None:
+        try:
+            await hass.config_entries.flow.async_configure(flow_id, {"code": code})
+        except Exception as exc:
+            _LOGGER.warning("Could not resume Xiaomi OAuth flow %s: %s", flow_id, exc)
+
+    hass.async_create_task(_resume())
+    return web.Response(
+        text=_html(
+            "Xiaomi Connected!",
+            "Sign-in complete! Returning to Home Assistant to load your devices…",
+            auto_close=True,
+        ),
+        content_type="text/html",
+    )
 
 
 def register_oauth_session(
     hass: HomeAssistant,
     flow_id: str,
     region: str,
-    base_url: str,
+    base_url: str = "",
 ) -> str:
-    """Register an OAuth session and return the official Xiaomi browser sign-in URL."""
-    _ensure_view(hass)
-    redirect_uri = f"{base_url.rstrip('/')}{OAUTH_PATH}/{flow_id}"
+    """Register an official-format webhook and return the exact Xiaomi OAuth2 authorize URL."""
+    _ensure_fallback_view(hass)
+    webhook_id = f"ms_smart_home_xiaomi_{secrets.token_hex(8)}"
+    try:
+        ha_webhook.async_register(
+            hass,
+            DOMAIN,
+            "MS Smart Home Xiaomi OAuth",
+            webhook_id,
+            _make_webhook_handler(hass, flow_id),
+            allowed_methods=("GET",),
+        )
+    except Exception as exc:
+        _LOGGER.warning("Could not register Xiaomi OAuth webhook %s: %s", webhook_id, exc)
+
+    # Exact redirect_uri pattern whitelisted by Xiaomi for client_id 2882303761520251711
+    redirect_uri = f"{OFFICIAL_REDIRECT_BASE}/api/webhook/{webhook_id}"
+
     sessions = hass.data.setdefault(DATA_OAUTH_SESSIONS, {})
     sessions[flow_id] = {
         "flow_id": flow_id,
         "region": region or "in",
+        "webhook_id": webhook_id,
         "redirect_uri": redirect_uri,
+        "active_base_url": base_url.rstrip("/") if base_url else "",
         "done": False,
         "code": "",
         "error": "",
     }
     query = urlencode(
         {
-            "client_id": XIAOMI_OAUTH_CLIENT_ID,
             "redirect_uri": redirect_uri,
+            "client_id": XIAOMI_OAUTH_CLIENT_ID,
             "response_type": "code",
             "state": flow_id,
-            "skip_confirm": "false",
             "_locale": "en_US",
         }
     )
@@ -63,11 +134,17 @@ def register_oauth_session(
 
 
 def pop_oauth_session(hass: HomeAssistant, flow_id: str) -> dict[str, Any] | None:
-    return hass.data.get(DATA_OAUTH_SESSIONS, {}).pop(flow_id, None)
+    session = hass.data.get(DATA_OAUTH_SESSIONS, {}).pop(flow_id, None)
+    if session and session.get("webhook_id"):
+        try:
+            ha_webhook.async_unregister(hass, str(session["webhook_id"]))
+        except Exception:
+            pass
+    return session
 
 
 class XiaomiOAuthCallbackView(HomeAssistantView):
-    """Receives Xiaomi's official OAuth 2.0 redirect and resumes the HA config flow."""
+    """Fallback callback endpoint at ``/api/ms_smart_home/xiaomi_oauth/{flow_id}``."""
 
     url = f"{OAUTH_PATH}/{{flow_id}}"
     name = "api:ms_smart_home:xiaomi_oauth"
@@ -77,40 +154,7 @@ class XiaomiOAuthCallbackView(HomeAssistantView):
         self._hass = hass
 
     async def get(self, request: web.Request, flow_id: str) -> web.Response:
-        session = self._hass.data.get(DATA_OAUTH_SESSIONS, {}).get(flow_id)
-        if session is None:
-            return web.Response(
-                text=_html("Session Expired", "This Xiaomi sign-in link has expired. Return to Home Assistant and try again."),
-                content_type="text/html",
-                status=404,
-            )
-        code = str(request.query.get("code") or "").strip()
-        err = str(request.query.get("error_description") or request.query.get("error") or "").strip()
-        if not code:
-            session["error"] = err or "Xiaomi did not return an authorization code."
-            return web.Response(
-                text=_html("Sign-In Not Completed", session["error"]),
-                content_type="text/html",
-                status=400,
-            )
-        session["code"] = code
-        session["done"] = True
-
-        async def _resume() -> None:
-            try:
-                await self._hass.config_entries.flow.async_configure(flow_id, {"code": code})
-            except Exception as exc:
-                _LOGGER.warning("Could not resume Xiaomi OAuth flow %s: %s", flow_id, exc)
-
-        self._hass.async_create_task(_resume())
-        return web.Response(
-            text=_html(
-                "Xiaomi Connected!",
-                "Sign-in complete! Returning to Home Assistant to load your devices…",
-                auto_close=True,
-            ),
-            content_type="text/html",
-        )
+        return await _process_callback(self._hass, flow_id, request)
 
 
 def _html(title: str, msg: str, auto_close: bool = False) -> str:
