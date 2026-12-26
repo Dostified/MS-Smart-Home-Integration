@@ -1,0 +1,734 @@
+"""Xiaomi Home (Mi Home / MIoT-Spec-V2) provider for MS Smart Home Integration.
+
+Authored from scratch using Xiaomi Cloud's signed REST/MIoT-Spec-V2 API so any Xiaomi
+device (lights, fans, switches, plugs, ACs, air purifiers, vacuums, sensors, and cameras)
+is discovered automatically with zero hardcoded model tables.
+
+Supports:
+1. Xiaomi Account (Email / Phone / Mi ID + Password) login with clear 2FA/CAPTCHA reporting
+2. Direct Token JSON login (`userId`, `serviceToken`, `ssecurity`, `region`) for Passkey/2FA accounts
+3. Optional local RTSP / go2rtc bridge URL per camera for live Xiaomi P2P video streaming
+"""
+
+from __future__ import annotations
+
+import base64
+from datetime import timedelta
+import hashlib
+import json
+import logging
+import os
+import random
+import re
+import time
+from typing import Any
+from urllib.parse import parse_qs, urlsplit
+
+from aiohttp import ClientError, ClientTimeout
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.update_coordinator import UpdateFailed
+
+from ..const import PROVIDER_XIAOMI
+from ..models import ControlSpec, DeviceRecord, ProviderCoordinator
+
+_LOGGER = logging.getLogger(__name__)
+
+XIAOMI_REGIONS: dict[str, str] = {
+    "in": "India (in)",
+    "sg": "Singapore (sg)",
+    "cn": "China Mainland (cn)",
+    "de": "Europe (de)",
+    "us": "United States (us)",
+    "ru": "Russia (ru)",
+}
+
+_REGION_HOSTS: dict[str, str] = {
+    "cn": "https://api.io.mi.com/app",
+    "in": "https://in.api.io.mi.com/app",
+    "sg": "https://sg.api.io.mi.com/app",
+    "de": "https://de.api.io.mi.com/app",
+    "us": "https://us.api.io.mi.com/app",
+    "ru": "https://ru.api.io.mi.com/app",
+}
+
+_MIOT_SPEC_BASE = "https://miot-spec.org/miot-spec-v2"
+_USER_AGENT = (
+    "Android-7.1.1-1.0.0-ONEPLUS A3010-136-123456789012345 "
+    "APP/xiaomi.smarthome APPV/62830"
+)
+_POLL_INTERVAL = timedelta(seconds=45)
+
+
+class XiaomiAuthError(Exception):
+    """Raised when Xiaomi account sign-in or token verification fails."""
+
+
+def _rc4_crypt(key: bytes, data: bytes) -> bytes:
+    """Pure-Python RC4 stream cipher (matches Xiaomi Cloud API signature encryption)."""
+    s = list(range(256))
+    j = 0
+    klen = len(key)
+    for i in range(256):
+        j = (j + s[i] + key[i % klen]) & 0xFF
+        s[i], s[j] = s[j], s[i]
+    # Xiaomi MIoT skips first 1024 keystream bytes (RC4-drop1024)
+    i = j = 0
+    for _ in range(1024):
+        i = (i + 1) & 0xFF
+        j = (j + s[i]) & 0xFF
+        s[i], s[j] = s[j], s[i]
+    out = bytearray(len(data))
+    for idx, b in enumerate(data):
+        i = (i + 1) & 0xFF
+        j = (j + s[i]) & 0xFF
+        s[i], s[j] = s[j], s[i]
+        out[idx] = b ^ s[(s[i] + s[j]) & 0xFF]
+    return bytes(out)
+
+
+def _generate_nonce(millis: int) -> str:
+    salt = bytearray(os.urandom(8))
+    salt.extend(int(millis / 60000).to_bytes(4, "big"))
+    return base64.b64encode(bytes(salt)).decode("ascii")
+
+
+def _signed_nonce(ssecurity: str, nonce: str) -> str:
+    raw = base64.b64decode(ssecurity) + base64.b64decode(nonce)
+    return base64.b64encode(hashlib.sha256(raw).digest()).decode("ascii")
+
+
+def _generate_enc_signature(url_path: str, method: str, signed_nonce: str, params: dict[str, str]) -> str:
+    parts = [method.upper(), url_path]
+    for k in sorted(params.keys()):
+        parts.append(f"{k}={params[k]}")
+    parts.append(signed_nonce)
+    return base64.b64encode(hashlib.sha1("&".join(parts).encode("utf-8")).digest()).decode("ascii")
+
+
+def _build_signed_params(url_path: str, ssecurity: str, data_obj: dict[str, Any]) -> tuple[dict[str, str], str]:
+    """Build RC4-encrypted Xiaomi Cloud request form parameters and return ``(params, signed_nonce)``."""
+    data_str = json.dumps(data_obj, separators=(",", ":"))
+    nonce = _generate_nonce(int(time.time() * 1000))
+    sn = _signed_nonce(ssecurity, nonce)
+    sn_bytes = base64.b64decode(sn)
+
+    params: dict[str, str] = {"data": data_str}
+    rc4_sig = _generate_enc_signature(url_path, "POST", sn, params)
+    params["rc4_hash__"] = rc4_sig
+    encrypted: dict[str, str] = {}
+    for k, v in params.items():
+        encrypted[k] = base64.b64encode(_rc4_crypt(sn_bytes, v.encode("utf-8"))).decode("ascii")
+    encrypted["signature"] = _generate_enc_signature(url_path, "POST", sn, encrypted)
+    encrypted["_nonce"] = nonce
+    encrypted["ssecurity"] = ssecurity
+    return encrypted, sn
+
+
+def _strip_xiaomi_prefix(text: str) -> str:
+    return text[11:] if text.startswith("&&&START&&&") else text
+
+
+def _translate_xiaomi_error_en(raw: str, code: int | None = None) -> str:
+    """Ensure Xiaomi login errors are always returned in clear English (never Chinese)."""
+    s = (raw or "").strip()
+    if code == 70016 or any(k in s for k in ("用户名或密码", "密码错误", "帐号或密码")):
+        return "Incorrect Xiaomi User ID/Email or Password."
+    if code == 87001 or "验证码" in s:
+        return "Xiaomi requires a CAPTCHA verification code. Please use QR Code sign-in instead."
+    if any(k in s for k in ("二次验证", "安全验证", "身份验证")):
+        return "Xiaomi requires 2FA verification. Please use QR Code sign-in instead."
+    if any(k in s for k in ("过期", "失效")):
+        return "The Xiaomi login session or QR code expired. Please generate a new QR code and try again."
+    if code == 70002 or any(k in s for k in ("频繁", "上限")):
+        return "Too many login attempts. Wait a few minutes or use QR Code sign-in."
+    if any(k in s for k in ("不存在", "未注册")):
+        return "Xiaomi account not found. Check your User ID, email, or phone number."
+    has_cjk = any("\u4e00" <= ch <= "\u9fff" or "\u3000" <= ch <= "\u303f" or "\uff00" <= ch <= "\uffef" for ch in s)
+    if has_cjk or not s:
+        return (
+            f"Xiaomi sign-in failed (code {code}). Please check your credentials or use QR Code sign-in."
+            if code
+            else "Xiaomi sign-in failed. Please check your credentials or use QR Code sign-in."
+        )
+    return s
+
+
+async def async_xiaomi_create_qr(hass: HomeAssistant, region: str = "in") -> dict[str, Any]:
+    """Generate a Xiaomi Account QR Code challenge (scan with Xiaomi Home / Mi Home app)."""
+    dev_id = _device_id_token()
+    session = async_get_clientsession(hass)
+    url = (
+        "https://account.xiaomi.com/longPolling/loginUrl"
+        "?_qrsize=480&qs=%3Fsid%3Dxiaomiio%26_json%3Dtrue%26_locale%3Den_US"
+        "&callback=https%3A%2F%2Fsts.api.io.mi.com%2Fsts"
+        "&_hasLogo=false&sid=xiaomiio"
+        "&serviceParam=%7B%22checkSafePhone%22%3Afalse%2C%22checkSafeAddress%22%3Afalse%2C%22lsrp_score%22%3A0.0%7D"
+        "&_locale=en_US&showActiveX=false&theme=&needTheme=false&bizDeviceType="
+    )
+    async with session.get(
+        url,
+        headers={"User-Agent": _USER_AGENT, "Accept-Language": "en-US,en;q=0.9"},
+        cookies={"sdkVersion": "accountsdk-18.8.15", "deviceId": dev_id},
+        timeout=ClientTimeout(total=20),
+    ) as resp:
+        obj = json.loads(_strip_xiaomi_prefix(await resp.text()))
+    login_url = str(obj.get("loginUrl") or "")
+    lp_url = str(obj.get("lp") or "")
+    if not login_url or not lp_url:
+        raise XiaomiAuthError(_translate_xiaomi_error_en(str(obj.get("desc") or ""), obj.get("code")))
+    return {
+        "login_url": login_url,
+        "lp_url": lp_url,
+        "device_id": dev_id,
+        "region": region if region in _REGION_HOSTS else "in",
+    }
+
+
+async def async_xiaomi_poll_qr(hass: HomeAssistant, challenge: dict[str, Any]) -> dict[str, str] | None:
+    """Poll Xiaomi QR login once; returns auth dict once approved, or None if still pending."""
+    lp_url = str(challenge.get("lp_url") or "")
+    if not lp_url:
+        raise XiaomiAuthError("QR session missing; generate a new QR code.")
+    session = async_get_clientsession(hass)
+    try:
+        async with session.get(
+            lp_url,
+            headers={"User-Agent": _USER_AGENT, "Accept-Language": "en-US,en;q=0.9"},
+            timeout=ClientTimeout(total=12),
+        ) as resp:
+            if resp.status != 200:
+                return None
+            obj = json.loads(_strip_xiaomi_prefix(await resp.text()))
+    except TimeoutError:
+        return None
+    ssecurity = str(obj.get("ssecurity") or "")
+    user_id = str(obj.get("userId") or "")
+    location = str(obj.get("location") or "")
+    if not ssecurity or not location:
+        code = obj.get("code")
+        if code in (70016, 0, None):
+            return None
+        msg = _translate_xiaomi_error_en(str(obj.get("desc") or ""), code)
+        if "expired" in msg.lower():
+            raise XiaomiAuthError(msg)
+        return None
+    service_token = ""
+    async with session.get(
+        location,
+        headers={"User-Agent": _USER_AGENT},
+        timeout=ClientTimeout(total=20),
+        allow_redirects=True,
+    ) as resp2:
+        if "serviceToken" in resp2.cookies:
+            service_token = str(resp2.cookies["serviceToken"].value)
+        if not service_token:
+            for sc in resp2.headers.getall("Set-Cookie", []):
+                m = re.search(r"serviceToken=([^;]+)", sc)
+                if m:
+                    service_token = m.group(1)
+                    break
+    if not service_token:
+        raise XiaomiAuthError("Xiaomi did not return a session token after QR approval.")
+    return {
+        "username": user_id,
+        "user_id": user_id,
+        "ssecurity": ssecurity,
+        "service_token": service_token,
+        "region": str(challenge.get("region") or "in"),
+        "device_id": str(challenge.get("device_id") or _device_id_token()),
+    }
+
+
+def _device_id_token() -> str:
+    return "".join(random.choices("ABCDEF0123456789", k=16))
+
+
+def _urn_short(urn: str) -> str:
+    """Extract concise type name from a MIoT URN, e.g. ``urn:miot-spec-v2:property:on:...`` -> ``on``."""
+    parts = str(urn or "").split(":")
+    return parts[3].lower() if len(parts) >= 4 else str(urn or "").lower()
+
+
+def _is_camera_model(model: str, spec_type: str = "") -> bool:
+    hay = f"{model} {spec_type}".lower()
+    return any(k in hay for k in ("camera", "ipc", "cam", "chuangmi.camera", "isa.camera", "mjsxj", "mwc"))
+
+
+def parse_xiaomi_token_input(raw: str, default_region: str = "in") -> dict[str, str]:
+    """Parse pasted Xiaomi auth JSON (`userId`, `serviceToken`, `ssecurity`, `region`)."""
+    text = (raw or "").strip()
+    if not text:
+        raise XiaomiAuthError("Paste your Xiaomi token JSON containing userId, serviceToken, and ssecurity.")
+    try:
+        obj = json.loads(text)
+    except ValueError as err:
+        raise XiaomiAuthError(f"Invalid JSON format: {err}") from err
+    if not isinstance(obj, dict):
+        raise XiaomiAuthError("Token data must be a JSON object.")
+    user_id = str(obj.get("userId") or obj.get("user_id") or obj.get("uid") or "").strip()
+    service_token = str(obj.get("serviceToken") or obj.get("service_token") or "").strip()
+    ssecurity = str(obj.get("ssecurity") or "").strip()
+    region = str(obj.get("region") or obj.get("country") or default_region or "in").strip().lower()
+    if region not in _REGION_HOSTS:
+        region = default_region if default_region in _REGION_HOSTS else "in"
+    if not user_id or not service_token or not ssecurity:
+        raise XiaomiAuthError("JSON must include userId, serviceToken, and ssecurity.")
+    return {
+        "user_id": user_id,
+        "service_token": service_token,
+        "ssecurity": ssecurity,
+        "region": region,
+        "username": str(obj.get("username") or user_id),
+        "device_id": str(obj.get("deviceId") or obj.get("device_id") or _device_id_token()),
+    }
+
+
+async def async_xiaomi_login(
+    hass: HomeAssistant,
+    username: str,
+    password: str,
+    region: str = "in",
+) -> dict[str, str]:
+    """Authenticate with Xiaomi Account (``serviceLogin`` -> ``serviceLoginAuth2`` -> ``serviceToken``)."""
+    clean_user = (username or "").strip()
+    clean_region = (region or "in").strip().lower()
+    if clean_region not in _REGION_HOSTS:
+        clean_region = "in"
+    if not clean_user or not password:
+        raise XiaomiAuthError("Enter your Xiaomi email/phone/ID and password.")
+
+    device_id = _device_id_token()
+    session = async_get_clientsession(hass)
+    headers = {"User-Agent": _USER_AGENT, "Content-Type": "application/x-www-form-urlencoded"}
+    cookies = {
+        "sdkVersion": "accountsdk-18.8.15",
+        "deviceId": device_id,
+    }
+
+    try:
+        # Step 1: Fetch _sign
+        async with session.get(
+            "https://account.xiaomi.com/pass/serviceLogin?sid=xiaomiio&_json=true",
+            headers=headers,
+            cookies=cookies,
+            timeout=ClientTimeout(total=20),
+        ) as resp:
+            raw1 = _strip_xiaomi_prefix(await resp.text())
+            data1 = json.loads(raw1)
+            sign = str(data1.get("_sign") or "")
+        if not sign:
+            raise XiaomiAuthError("Xiaomi login did not return a session sign token. Try Token JSON sign-in.")
+
+        # Step 2: Submit credentials
+        pwd_md5 = hashlib.md5(password.encode("utf-8")).hexdigest().upper()
+        form = {
+            "sid": "xiaomiio",
+            "hash": pwd_md5,
+            "callback": "https://sts.api.io.mi.com/sts",
+            "qs": "%3Fsid%3Dxiaomiio%26_json%3Dtrue",
+            "user": clean_user,
+            "_sign": sign,
+            "_json": "true",
+        }
+        async with session.post(
+            "https://account.xiaomi.com/pass/serviceLoginAuth2",
+            data=form,
+            headers=headers,
+            cookies={**cookies, "userId": clean_user},
+            timeout=ClientTimeout(total=20),
+        ) as resp:
+            raw2 = _strip_xiaomi_prefix(await resp.text())
+            data2 = json.loads(raw2)
+
+        if data2.get("notificationUrl"):
+            raise XiaomiAuthError(
+                "Xiaomi requested 2FA / Email verification on this account. "
+                "Sign in on the Xiaomi site/app once or use the Token JSON sign-in option."
+            )
+        if data2.get("captchaUrl"):
+            raise XiaomiAuthError(
+                "Xiaomi showed a CAPTCHA challenge. Wait a minute and retry, or use the Token JSON sign-in option."
+            )
+        ssecurity = str(data2.get("ssecurity") or "")
+        user_id = str(data2.get("userId") or "")
+        location = str(data2.get("location") or "")
+        if not ssecurity or not location:
+            desc = _translate_xiaomi_error_en(str(data2.get("desc") or data2.get("description") or ""), data2.get("code"))
+            raise XiaomiAuthError(desc)
+
+        # Step 3: Follow STS location to receive serviceToken cookie
+        async with session.get(
+            location,
+            headers={"User-Agent": _USER_AGENT},
+            timeout=ClientTimeout(total=20),
+            allow_redirects=True,
+        ) as resp3:
+            service_token = ""
+            if "serviceToken" in resp3.cookies:
+                service_token = str(resp3.cookies["serviceToken"].value)
+            if not service_token:
+                # Fallback parse Set-Cookie header
+                for sc in resp3.headers.getall("Set-Cookie", []):
+                    m = re.search(r"serviceToken=([^;]+)", sc)
+                    if m:
+                        service_token = m.group(1)
+                        break
+        if not service_token:
+            raise XiaomiAuthError("Xiaomi did not return a serviceToken cookie.")
+
+        return {
+            "username": clean_user,
+            "user_id": user_id,
+            "ssecurity": ssecurity,
+            "service_token": service_token,
+            "region": clean_region,
+            "device_id": device_id,
+        }
+    except XiaomiAuthError:
+        raise
+    except (ClientError, TimeoutError, ValueError) as err:
+        raise XiaomiAuthError(f"Could not connect to Xiaomi Cloud: {err}") from err
+
+
+async def async_xiaomi_api_call(
+    hass: HomeAssistant,
+    creds: dict[str, str],
+    path: str,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    """Send an RC4-signed POST call to Xiaomi Cloud API."""
+    region = str(creds.get("region") or "in").lower()
+    base = _REGION_HOSTS.get(region, _REGION_HOSTS["in"])
+    url = f"{base}{path}"
+    api_path = path if path.startswith("/app") else path
+    ssecurity = str(creds["ssecurity"])
+    user_id = str(creds["user_id"])
+    service_token = str(creds["service_token"])
+    device_id = str(creds.get("device_id") or "ABCDEF0123456789")
+
+    params, signed_nonce = _build_signed_params(api_path, ssecurity, payload)
+    headers = {
+        "User-Agent": _USER_AGENT,
+        "Content-Type": "application/x-www-form-urlencoded",
+        "x-xiaomi-protocal-flag-cli": "PROTOCAL-HTTP2",
+        "MIOT-ENCRYPT-ALGORITHM": "ENCRYPT-RC4",
+    }
+    cookies = {
+        "userId": user_id,
+        "serviceToken": service_token,
+        "yetAnotherServiceToken": service_token,
+        "locale": "en_IN" if region == "in" else "en_US",
+        "channel": "MI_APP_STORE",
+        "deviceId": device_id,
+    }
+    session = async_get_clientsession(hass)
+    async with session.post(
+        url,
+        data=params,
+        headers=headers,
+        cookies=cookies,
+        timeout=ClientTimeout(total=20),
+    ) as resp:
+        if resp.status == 401:
+            raise XiaomiAuthError("Xiaomi session expired; please re-authenticate.")
+        text = await resp.text()
+        if not text:
+            return {}
+        try:
+            dec = _rc4_crypt(base64.b64decode(signed_nonce), base64.b64decode(text)).decode("utf-8")
+            obj = json.loads(dec)
+        except Exception:
+            obj = json.loads(_strip_xiaomi_prefix(text))
+        if isinstance(obj, dict) and obj.get("code") in (2, 3):
+            raise XiaomiAuthError("Xiaomi session expired; please re-authenticate.")
+        return obj if isinstance(obj, dict) else {}
+
+
+class XiaomiHomeCoordinator(ProviderCoordinator):
+    """Unified Xiaomi Home (MIoT-Spec-V2) coordinator with camera & RTSP/go2rtc support."""
+
+    provider_id = PROVIDER_XIAOMI
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+        super().__init__(hass, entry, update_interval=_POLL_INTERVAL)
+        self._creds: dict[str, str] = {
+            "username": str(entry.data.get("username") or ""),
+            "user_id": str(entry.data.get("user_id") or ""),
+            "ssecurity": str(entry.data.get("ssecurity") or ""),
+            "service_token": str(entry.data.get("service_token") or ""),
+            "region": str(entry.data.get("region") or "in").lower(),
+            "device_id": str(entry.data.get("device_id") or _device_id_token()),
+        }
+        self._password = str(entry.data.get("password") or "")
+        self._go2rtc_base = str(entry.options.get("go2rtc_url") or entry.data.get("go2rtc_url") or "").strip().rstrip("/")
+        self._camera_urls: dict[str, str] = dict(entry.options.get("camera_urls") or {})
+        self._spec_cache: dict[str, list[dict[str, Any]]] = {}
+        self._devices_meta: dict[str, dict[str, Any]] = {}
+        self._prop_map: dict[tuple[str, str], tuple[int, int, str]] = {}  # (did, control_key) -> (siid, piid, format)
+        self._prop_values: dict[str, dict[str, Any]] = {}
+
+    async def _relogin_if_needed(self) -> bool:
+        if not self._password or not self._creds.get("username"):
+            return False
+        try:
+            fresh = await async_xiaomi_login(
+                self.hass, self._creds["username"], self._password, self._creds["region"]
+            )
+            self._creds.update(fresh)
+            self.update_entry_data(fresh)
+            return True
+        except Exception as err:
+            _LOGGER.warning("Xiaomi auto re-login failed: %s", err)
+            return False
+
+    async def _call(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await async_xiaomi_api_call(self.hass, self._creds, path, payload)
+        except XiaomiAuthError:
+            if await self._relogin_if_needed():
+                return await async_xiaomi_api_call(self.hass, self._creds, path, payload)
+            raise ConfigEntryAuthFailed("Xiaomi Home session expired; please re-authenticate.")
+
+    async def _fetch_miot_controls(self, spec_type: str) -> list[dict[str, Any]]:
+        """Fetch and simplify MIoT-Spec-V2 services/properties for a device model URN."""
+        if not spec_type:
+            return []
+        if spec_type in self._spec_cache:
+            return self._spec_cache[spec_type]
+        session = async_get_clientsession(self.hass)
+        controls: list[dict[str, Any]] = []
+        try:
+            async with session.get(
+                f"{_MIOT_SPEC_BASE}/instance?type={spec_type}",
+                timeout=ClientTimeout(total=15),
+            ) as resp:
+                if resp.status != 200:
+                    return []
+                spec = await resp.json(content_type=None)
+            for svc in spec.get("services") or []:
+                siid = int(svc.get("iid") or 0)
+                svc_name = _urn_short(svc.get("type") or "")
+                if siid <= 0 or svc_name == "device-information":
+                    continue
+                for prop in svc.get("properties") or []:
+                    piid = int(prop.get("iid") or 0)
+                    p_name = _urn_short(prop.get("type") or "")
+                    p_fmt = str(prop.get("format") or "").lower()
+                    access = set(prop.get("access") or [])
+                    if piid <= 0 or not ("read" in access or "write" in access):
+                        continue
+                    controls.append({
+                        "siid": siid,
+                        "piid": piid,
+                        "svc": svc_name,
+                        "prop": p_name,
+                        "fmt": p_fmt,
+                        "writable": "write" in access,
+                        "desc": str(prop.get("description") or p_name.replace("-", " ").title()),
+                        "unit": prop.get("unit") if prop.get("unit") not in (None, "none") else None,
+                        "range": prop.get("value-range"),
+                        "value_list": prop.get("value-list"),
+                    })
+        except Exception as err:
+            _LOGGER.debug("MIoT spec fetch skipped for %s: %s", spec_type, err)
+        self._spec_cache[spec_type] = controls
+        return controls
+
+    def _resolve_camera_stream_url(self, did: str, meta: dict[str, Any]) -> str | None:
+        override = str(self._camera_urls.get(did) or "").strip()
+        if override:
+            return override
+        if self._go2rtc_base:
+            return f"{self._go2rtc_base}/xiaomi_{did}"
+        local_ip = str(meta.get("localip") or "").strip()
+        if local_ip and meta.get("rtsp_port"):
+            return f"rtsp://{local_ip}:{meta['rtsp_port']}/live/ch00_0"
+        return None
+
+    async def async_get_stream_url(self, device_id: str) -> str | None:
+        meta = self._devices_meta.get(device_id)
+        if not meta:
+            return None
+        return self._resolve_camera_stream_url(device_id, meta)
+
+    async def _async_update_data(self) -> dict[str, DeviceRecord]:
+        res = await self._call(
+            "/home/device_list",
+            {"getVirtualModel": False, "getHuamiDevices": 0},
+        )
+        raw_list = (res.get("result") or {}).get("list") or []
+        if not isinstance(raw_list, list):
+            raise UpdateFailed("Invalid device list returned by Xiaomi Cloud")
+
+        records: dict[str, DeviceRecord] = {}
+        poll_params: list[dict[str, Any]] = []
+
+        for dev in raw_list:
+            if not isinstance(dev, dict):
+                continue
+            did = str(dev.get("did") or "").strip()
+            if not did:
+                continue
+            name = str(dev.get("name") or did).strip()
+            model = str(dev.get("model") or "xiaomi.device").strip()
+            online = bool(dev.get("isOnline", True))
+            spec_type = str(dev.get("spec_type") or "")
+            localip = str(dev.get("localip") or "")
+            self._devices_meta[did] = {
+                "did": did,
+                "name": name,
+                "model": model,
+                "online": online,
+                "localip": localip,
+                "token": str(dev.get("token") or ""),
+                "spec_type": spec_type,
+                "rssi": dev.get("rssi"),
+            }
+            spec_props = await self._fetch_miot_controls(spec_type)
+            controls: dict[str, ControlSpec] = {}
+            is_cam = _is_camera_model(model, spec_type)
+
+            # Build camera entity for every Xiaomi IP camera
+            if is_cam:
+                stream_url = self._resolve_camera_stream_url(did, self._devices_meta[did])
+                controls["camera"] = ControlSpec(
+                    key="camera",
+                    name=name,
+                    platform="camera",
+                    icon="mdi:cctv",
+                    attributes={
+                        "local_ip": localip or None,
+                        "model": model,
+                        "has_stream": bool(stream_url),
+                        "stream_hint": (
+                            None
+                            if stream_url
+                            else "Set a go2rtc/RTSP URL in Configure for live Xiaomi P2P video."
+                        ),
+                    },
+                    meta={"supports_stream": bool(stream_url), "rtsp_transport": "tcp"},
+                )
+
+            # Map MIoT properties cleanly (cap per device to keep HA tidy)
+            for p in spec_props[:18]:
+                siid, piid = p["siid"], p["piid"]
+                ckey = f"s{siid}p{piid}"
+                self._prop_map[(did, ckey)] = (siid, piid, p["fmt"])
+                poll_params.append({"did": did, "siid": siid, "piid": piid})
+
+                cur_val = self._prop_values.get(did, {}).get(ckey)
+                pname = p["prop"]
+                pfmt = p["fmt"]
+                writable = p["writable"]
+
+                if writable and pfmt == "bool":
+                    controls[ckey] = ControlSpec(
+                        key=ckey,
+                        name=p["desc"],
+                        platform="switch",
+                        value=bool(cur_val) if cur_val is not None else False,
+                        icon="mdi:power" if pname == "on" else None,
+                    )
+                elif writable and p["range"] and len(p["range"]) >= 2:
+                    vmin, vmax = float(p["range"][0]), float(p["range"][1])
+                    vstep = float(p["range"][2]) if len(p["range"]) >= 3 else 1.0
+                    controls[ckey] = ControlSpec(
+                        key=ckey,
+                        name=p["desc"],
+                        platform="number",
+                        value=float(cur_val) if isinstance(cur_val, (int, float)) else vmin,
+                        min_value=vmin,
+                        max_value=vmax,
+                        step=vstep if vstep > 0 else 1.0,
+                        unit=p["unit"],
+                    )
+                elif writable and p["value_list"]:
+                    opts = [str(item.get("description") or item.get("value")) for item in p["value_list"]]
+                    controls[ckey] = ControlSpec(
+                        key=ckey,
+                        name=p["desc"],
+                        platform="select",
+                        value=str(cur_val) if cur_val is not None else (opts[0] if opts else ""),
+                        options=opts,
+                    )
+                else:
+                    controls[ckey] = ControlSpec(
+                        key=ckey,
+                        name=p["desc"],
+                        platform="sensor",
+                        value=cur_val,
+                        unit=p["unit"],
+                        device_class=(
+                            "temperature"
+                            if "temperature" in pname
+                            else ("humidity" if "humidity" in pname else ("battery" if "battery" in pname else None))
+                        ),
+                    )
+
+            records[did] = DeviceRecord(
+                device_id=did,
+                name=name,
+                manufacturer="Xiaomi",
+                model=model,
+                online=online,
+                controls=controls,
+                extra_attributes={"did": did, "local_ip": localip, "region": self._creds["region"]},
+            )
+
+        # Batch fetch live property states (chunks of 120 per Xiaomi API limits)
+        if poll_params:
+            for i in range(0, len(poll_params), 120):
+                chunk = poll_params[i : i + 120]
+                try:
+                    pres = await self._call("/miotspec/prop/get", {"params": chunk})
+                    for item in pres.get("result") or []:
+                        if item.get("code") == 0 and "value" in item:
+                            did = str(item.get("did") or "")
+                            ckey = f"s{item.get('siid')}p{item.get('piid')}"
+                            val = item.get("value")
+                            self._prop_values.setdefault(did, {})[ckey] = val
+                            rec = records.get(did)
+                            if rec and ckey in rec.controls:
+                                rec.controls[ckey].value = val
+                except Exception as err:
+                    _LOGGER.debug("Xiaomi property poll skipped: %s", err)
+
+        return records
+
+    async def async_send_command(self, device_id: str, key: str, value: Any) -> bool:
+        mapping = self._prop_map.get((device_id, key))
+        if mapping is None:
+            return False
+        siid, piid, pfmt = mapping
+        out_val: Any = value
+        if pfmt == "bool":
+            out_val = bool(value) if isinstance(value, bool) else str(value).lower() in ("1", "true", "on", "yes")
+        elif "int" in pfmt or "uint" in pfmt:
+            try:
+                out_val = int(round(float(value)))
+            except (TypeError, ValueError):
+                return False
+        elif "float" in pfmt:
+            try:
+                out_val = float(value)
+            except (TypeError, ValueError):
+                return False
+        try:
+            res = await self._call(
+                "/miotspec/prop/set",
+                {"params": [{"did": device_id, "siid": siid, "piid": piid, "value": out_val}]},
+            )
+            results = res.get("result") or []
+            ok = bool(results) and results[0].get("code") == 0
+            if ok:
+                self._prop_values.setdefault(device_id, {})[key] = out_val
+                if self.data and device_id in self.data and key in self.data[device_id].controls:
+                    self.data[device_id].controls[key].value = out_val
+                self.async_set_updated_data(self.data or {})
+            return ok
+        except Exception as err:
+            _LOGGER.warning("Xiaomi command failed (%s/%s=%r): %s", device_id, key, out_val, err)
+            return False
