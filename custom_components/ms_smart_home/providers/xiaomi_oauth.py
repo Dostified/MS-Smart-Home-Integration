@@ -11,15 +11,17 @@ also keeps a fallback endpoint at ``/api/ms_smart_home/xiaomi_oauth/{flow_id}``.
 
 from __future__ import annotations
 
+import json
 import logging
 import secrets
 from typing import Any
 from urllib.parse import urlencode
 
-from aiohttp import web
+from aiohttp import ClientTimeout, web
 from homeassistant.components import webhook as ha_webhook
 from homeassistant.components.http import HomeAssistantView
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from ..const import DOMAIN
 
@@ -31,6 +33,79 @@ OAUTH_PATH = "/api/ms_smart_home/xiaomi_oauth"
 # Official Xiaomi Home Assistant public OAuth app ID & registered redirect origin
 XIAOMI_OAUTH_CLIENT_ID = "2882303761520251711"
 OFFICIAL_REDIRECT_BASE = "http://homeassistant.local:8123"
+_OAUTH_TOKEN_URL = "https://ha.api.io.mi.com/app/v2/ha/oauth/get_token"
+
+
+async def async_exchange_oauth_code(
+    hass: HomeAssistant,
+    code: str,
+    redirect_uri: str,
+    region: str = "in",
+) -> dict[str, Any]:
+    """Exchange Xiaomi OAuth authorization code for ``access_token`` / ``refresh_token``."""
+    data = {
+        "client_id": XIAOMI_OAUTH_CLIENT_ID,
+        "redirect_uri": redirect_uri,
+        "code": code.strip(),
+    }
+    session = async_get_clientsession(hass)
+    region_host = (
+        f"https://{region}.ha.api.io.mi.com/app/v2/ha/oauth/get_token"
+        if region in ("in", "sg", "de", "us", "ru")
+        else _OAUTH_TOKEN_URL
+    )
+    last_err = "Could not exchange Xiaomi OAuth code for token."
+    for url in dict.fromkeys([_OAUTH_TOKEN_URL, region_host]):
+        try:
+            async with session.get(
+                url,
+                params={"data": json.dumps(data)},
+                headers={
+                    "content-type": "application/x-www-form-urlencoded",
+                    "X-Client-BizId": "haapi",
+                    "X-Client-AppId": XIAOMI_OAUTH_CLIENT_ID,
+                },
+                timeout=ClientTimeout(total=20),
+            ) as resp:
+                body = await resp.json(content_type=None)
+            result = body.get("result") if isinstance(body, dict) else None
+            if isinstance(result, dict) and result.get("access_token"):
+                return {
+                    "access_token": str(result["access_token"]),
+                    "refresh_token": str(result.get("refresh_token") or ""),
+                    "user_id": str(result.get("union_id") or result.get("open_id") or result.get("user_id") or "xiaomi"),
+                    "username": str(result.get("union_id") or result.get("open_id") or "xiaomi"),
+                    "region": region or "in",
+                    "auth_type": "oauth",
+                }
+            # Try redirect_uri = OFFICIAL_REDIRECT_BASE if Xiaomi expects base origin
+            if redirect_uri != OFFICIAL_REDIRECT_BASE:
+                data_base = {**data, "redirect_uri": OFFICIAL_REDIRECT_BASE}
+                async with session.get(
+                    url,
+                    params={"data": json.dumps(data_base)},
+                    headers={
+                    "content-type": "application/x-www-form-urlencoded",
+                    "X-Client-BizId": "haapi",
+                    "X-Client-AppId": XIAOMI_OAUTH_CLIENT_ID,
+                },
+                    timeout=ClientTimeout(total=20),
+                ) as resp2:
+                    body2 = await resp2.json(content_type=None)
+                res2 = body2.get("result") if isinstance(body2, dict) else None
+                if isinstance(res2, dict) and res2.get("access_token"):
+                    return {
+                        "access_token": str(res2["access_token"]),
+                        "refresh_token": str(res2.get("refresh_token") or ""),
+                        "user_id": str(res2.get("union_id") or res2.get("open_id") or res2.get("user_id") or "xiaomi"),
+                        "username": str(res2.get("union_id") or res2.get("open_id") or "xiaomi"),
+                        "region": region or "in",
+                        "auth_type": "oauth",
+                    }
+            last_err = str((body or {}).get("description") or (body or {}).get("message") or f"HTTP {resp.status}")
+        except Exception as exc:
+            last_err = str(exc)
+    raise RuntimeError(last_err)
 
 
 def _ensure_fallback_view(hass: HomeAssistant) -> None:

@@ -399,9 +399,33 @@ async def async_xiaomi_api_call(
     path: str,
     payload: dict[str, Any],
 ) -> dict[str, Any]:
-    """Send an RC4-signed POST call to Xiaomi Cloud API."""
+    """Send either an OAuth Bearer call or an RC4-signed POST call to Xiaomi Cloud API."""
     region = str(creds.get("region") or "in").lower()
     base = _REGION_HOSTS.get(region, _REGION_HOSTS["in"])
+    access_token = str(creds.get("access_token") or "")
+    if access_token and not creds.get("ssecurity"):
+        session = async_get_clientsession(hass)
+        ha_base = (
+            f"https://{region}.ha.api.io.mi.com/app/v2"
+            if region in ("in", "sg", "de", "us", "ru")
+            else "https://ha.api.io.mi.com/app/v2"
+        )
+        headers = {
+            "Authorization": f"Bearer {access_token}",
+            "X-Client-BizId": "haapi",
+            "X-Client-AppId": "2882303761520251711",
+            "Content-Type": "application/json",
+            "User-Agent": _USER_AGENT,
+        }
+        async with session.post(f"{ha_base}{path}", json=payload, headers=headers, timeout=ClientTimeout(total=20)) as resp:
+            if resp.status == 401:
+                raise XiaomiAuthError("Xiaomi OAuth token expired; please re-authenticate.")
+            text = await resp.text()
+            obj = json.loads(_strip_xiaomi_prefix(text)) if text else {}
+            if isinstance(obj, dict) and obj.get("code") in (2, 3):
+                raise XiaomiAuthError("Xiaomi OAuth token expired; please re-authenticate.")
+            return obj if isinstance(obj, dict) else {}
+
     url = f"{base}{path}"
     api_path = path if path.startswith("/app") else path
     ssecurity = str(creds["ssecurity"])
@@ -459,6 +483,8 @@ class XiaomiHomeCoordinator(ProviderCoordinator):
             "user_id": str(entry.data.get("user_id") or ""),
             "ssecurity": str(entry.data.get("ssecurity") or ""),
             "service_token": str(entry.data.get("service_token") or ""),
+            "access_token": str(entry.data.get("access_token") or ""),
+            "refresh_token": str(entry.data.get("refresh_token") or ""),
             "region": str(entry.data.get("region") or "in").lower(),
             "device_id": str(entry.data.get("device_id") or _device_id_token()),
         }
@@ -560,6 +586,10 @@ class XiaomiHomeCoordinator(ProviderCoordinator):
             {"getVirtualModel": False, "getHuamiDevices": 0},
         )
         raw_list = (res.get("result") or {}).get("list") or []
+        if (not raw_list) and self._creds.get("access_token") and not self._creds.get("ssecurity"):
+            # Official Xiaomi OAuth v2 API uses paginated device_list_page
+            paged = await self._call("/home/device_list_page", {"limit": 200})
+            raw_list = (paged.get("result") or {}).get("list") or []
         if not isinstance(raw_list, list):
             raise UpdateFailed("Invalid device list returned by Xiaomi Cloud")
 
