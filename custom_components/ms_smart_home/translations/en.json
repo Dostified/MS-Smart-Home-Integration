@@ -232,18 +232,18 @@
       },
       "xiaomi_home": {
         "title": "Xiaomi Home (Mi Home / MIoT)",
-        "description": "Connect your Xiaomi / Mijia smart home devices and cameras using MIoT-Spec-V2.",
+        "description": "Connect your Xiaomi / Mijia smart home devices and cameras using MIoT-Spec-V2. **QR Code** works instantly on custom domains (no redirect needed).",
         "menu_options": {
+          "xiaomi_qr": "Scan QR Code (Instant — Recommended for Custom Domains)",
           "xiaomi_browser_start": "Sign in with Official Xiaomi Browser Page",
           "xiaomi_browser_paste": "Finish Browser Sign-In (Paste Redirect URL)",
-          "xiaomi_qr": "Scan QR Code (Xiaomi Home / Mi Home App)",
           "xiaomi_password": "Xiaomi User ID / Email / Phone + Password",
           "xiaomi_token": "Paste Xiaomi Token JSON (2FA / Passkey)"
         }
       },
       "xiaomi_browser_start": {
         "title": "Xiaomi Official Browser Sign-In",
-        "description": "Select your Xiaomi server region and click **Submit** to open the official Xiaomi sign-in page in your browser.",
+        "description": "Select your Xiaomi server region and click **Submit** to open the official Xiaomi sign-in page.\n\n*Tip:* Xiaomi's servers only allow `http://homeassistant.local:8123` as the redirect address. If you open Home Assistant from a custom domain (like `redmi.dostified.com`), either use **Scan QR Code** instead (instant, no redirect), or copy the redirected URL and paste it in **Finish Browser Sign-In (Paste Redirect URL)**.",
         "data": {
           "region": "Xiaomi Region / Server",
           "go2rtc_url": "Optional go2rtc RTSP Base URL (for cameras)"
