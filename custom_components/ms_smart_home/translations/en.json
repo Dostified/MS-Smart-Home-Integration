@@ -1,0 +1,554 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "MS Smart Home Integration",
+        "description": "![Developed by Mukesh](https://raw.githubusercontent.com/Dostified/MS-Smart-Home-Integration/main/custom_components/ms_smart_home/brand/dev_banner.png)\n\n[![WhatsApp](https://img.shields.io/badge/WhatsApp-1fa855?style=flat-square&logo=whatsapp&logoColor=white)](https://whatsapp.com/channel/0029Va8zuwILCoX7PJQRD71K) [![Telegram](https://img.shields.io/badge/Telegram-1e96c8?style=flat-square&logo=telegram&logoColor=white)](https://t.me/Dostified) [![Instagram](https://img.shields.io/badge/Instagram-E4405F?style=flat-square&logo=instagram&logoColor=white)](https://www.instagram.com/Dostified) [![Facebook](https://img.shields.io/badge/Facebook-1877F2?style=flat-square&logo=facebook&logoColor=white)](https://www.facebook.com/Dostified) [![X](https://img.shields.io/badge/X-000000?style=flat-square&logo=x&logoColor=white)](https://twitter.com/dostified) [![YouTube](https://img.shields.io/badge/YouTube-FF0000?style=flat-square&logo=youtube&logoColor=white)](https://youtube.com/@Dostified)\n\nChoose a smart home brand or camera provider to connect.",
+        "menu_options": {
+          "ms_ip_cam": "MS IP Cam (Phone Camera)",
+          "vguard": "V-Guard Smart 2.0",
+          "qubo": "Qubo Smart Home",
+          "ezviz": "Hikvision EZVIZ",
+          "ezykam": "CP Plus EZYKAM+",
+          "rtsp": "Local RTSP / ONVIF Camera",
+          "tuya": "Tuya / Smart Life",
+          "tapo": "TP-Link Tapo",
+          "atomberg": "Atomberg",
+          "evolviot": "EvolvIoT",
+          "miraie": "Panasonic MirAIe",
+          "alexa": "Amazon Alexa & Fire TV",
+          "ha_sync": "Home Assistant Sync (Multi-Home Mesh & App)"
+        }
+      },
+      "ms_ip_cam": {
+        "title": "Select Detected MS IP Cam",
+        "description": "Pick an MS IP Cam app detected on your Wi-Fi or enter an address manually.",
+        "data": {
+          "device": "Camera"
+        }
+      },
+      "ms_ip_cam_manual": {
+        "title": "Connect MS IP Cam Manually",
+        "description": "Enter the phone IP address (e.g. 192.168.1.50) or full RTSP URL.",
+        "data": {
+          "connection_url": "Phone IP or RTSP URL"
+        }
+      },
+      "ms_ip_cam_confirm": {
+        "title": "Confirm MS IP Cam",
+        "description": "Do you want to add {name} ({ip})?"
+      },
+      "ms_ip_cam_credentials": {
+        "title": "MS IP Cam Credentials",
+        "description": "Authentication is enabled on {name} ({ip}). Enter username and password.",
+        "data": {
+          "username": "Username",
+          "password": "Password"
+        }
+      },
+      "vguard": {
+        "title": "V-Guard Smart 2.0",
+        "description": "Select how you want to sign in to V-Guard.",
+        "menu_options": {
+          "vguard_password": "Email & Password",
+          "vguard_mobile_otp": "Mobile Number + OTP",
+          "vguard_email_otp": "Email + OTP"
+        }
+      },
+      "vguard_password": {
+        "title": "V-Guard Login",
+        "data": {
+          "email": "Email",
+          "password": "Password"
+        }
+      },
+      "vguard_mobile_otp": {
+        "title": "V-Guard Mobile OTP",
+        "data": {
+          "mobile": "Mobile Number",
+          "country_code": "Country Code (e.g. +91)"
+        }
+      },
+      "vguard_email_otp": {
+        "title": "V-Guard Email OTP",
+        "data": {
+          "email": "Email"
+        }
+      },
+      "vguard_verify_otp": {
+        "title": "Verify V-Guard OTP",
+        "description": "Enter the OTP sent to {identifier}.",
+        "data": {
+          "otp": "OTP Code"
+        }
+      },
+      "qubo": {
+        "title": "Qubo Smart Home",
+        "description": "Select how you want to sign in to Qubo.",
+        "menu_options": {
+          "qubo_password": "Email & Password",
+          "qubo_otp": "Phone Number + OTP"
+        }
+      },
+      "qubo_password": {
+        "title": "Qubo Login",
+        "description": "{error_detail}",
+        "data": {
+          "email": "Email",
+          "password": "Password"
+        }
+      },
+      "qubo_otp": {
+        "title": "Qubo Phone OTP",
+        "description": "{error_detail}",
+        "data": {
+          "phone": "Phone Number",
+          "isd_code": "ISD Code (e.g. +91)"
+        }
+      },
+      "qubo_verify_otp": {
+        "title": "Verify Qubo OTP",
+        "description": "Enter the OTP sent to {phone}.\n\n{error_detail}",
+        "data": {
+          "otp": "OTP Code"
+        }
+      },
+      "ezviz": {
+        "title": "Hikvision EZVIZ Login",
+        "description": "For local video, add the 6-letter verification code from the camera's label. For a Hikvision recorder, leave it empty, finish this step, then open Configure and enter the recorder's own admin password. The Open Platform keys are optional and give video over the internet.",
+        "data": {
+          "email": "Email or Phone",
+          "password": "Password",
+          "verification_code": "Camera Verification Code (Optional)",
+          "app_key": "Open Platform App Key (Optional)",
+          "app_secret": "Open Platform App Secret (Optional)"
+        }
+      },
+      "ezviz_mfa": {
+        "title": "EZVIZ Verification Code",
+        "description": "Enter the verification code sent to {email}.",
+        "data": {
+          "mfa_code": "Verification Code"
+        }
+      },
+      "ezykam": {
+        "title": "CP Plus EZYKAM+ QR Login",
+        "description": "Open the ezyKam+ app, scan the QR code below, approve login, then click Submit.\n\n{qr_content}"
+      },
+      "rtsp": {
+        "title": "Local RTSP / ONVIF Cameras",
+        "description": "Select a discovered LAN camera or enter an RTSP URL manually.",
+        "data": {
+          "camera": "Camera"
+        }
+      },
+      "rtsp_manual": {
+        "title": "Local RTSP / ONVIF Camera Setup",
+        "data": {
+          "name": "Camera Name",
+          "rtsp_url": "Camera IP address or RTSP URL",
+          "username": "Username (Optional)",
+          "password": "Password (Optional)",
+          "channels": "Camera numbers (for a DVR or NVR, such as 1-4 or 1,3)"
+        },
+        "description": "The address can be just the camera's IP address; the right video address is found for you. Use the login of the camera or recorder itself, not of its app account.\n\n{error_detail}"
+      },
+      "tuya": {
+        "title": "Tuya / Smart Life",
+        "description": "Enter your Smart Life User Code (found in App → Settings → Account & Security).",
+        "data": {
+          "user_code": "User Code"
+        }
+      },
+      "tuya_qr": {
+        "title": "Approve Tuya / Smart Life Login",
+        "description": "Open the Tuya / Smart Life app, scan the QR code below, confirm login, then click Submit.\n\n{qr_content}"
+      },
+      "tapo": {
+        "title": "TP-Link Tapo Login",
+        "description": "For live video, create a Camera Account in the Tapo app (Camera Settings, Advanced Settings) and enter it here. You can also add it later under Configure.",
+        "data": {
+          "email": "TP-Link Email",
+          "password": "TP-Link Password",
+          "camera_username": "Camera Account Username (Optional)",
+          "camera_password": "Camera Account Password (Optional)"
+        }
+      },
+      "tapo_mfa": {
+        "title": "Tapo Verification Code",
+        "description": "Enter the 6-digit email verification code sent to {email}.",
+        "data": {
+          "mfa_code": "Verification Code"
+        }
+      },
+      "atomberg": {
+        "title": "Atomberg (Local Wi-Fi First + Cloud Fallback)",
+        "description": "{discovered_summary}\n\nLeave both fields blank to use Local Wi-Fi UDP only, or add Developer Cloud credentials to automatically switch to Cloud when a fan isn't reachable locally.",
+        "data": {
+          "api_key": "API Key (Optional — Cloud Fallback)",
+          "refresh_token": "Refresh Token (Optional — Cloud Fallback)"
+        }
+      },
+      "evolviot": {
+        "title": "EvolvIoT",
+        "data": {
+          "api_key": "API Key"
+        }
+      },
+      "miraie": {
+        "title": "Panasonic MirAIe",
+        "data": {
+          "username": "Email or Mobile Number",
+          "password": "Password"
+        }
+      },
+      "alexa": {
+        "title": "Amazon Alexa & Fire TV",
+        "description": "Choose how you want to connect your Amazon Alexa speakers & Fire TVs.",
+        "menu_options": {
+          "alexa_password": "Amazon Email + Password + 52-char 2FA Key (Auto-Renew)",
+          "alexa_cookie": "Amazon Cookie-Editor JSON / Header (Passkey & 2FA)"
+        }
+      },
+      "alexa_cookie": {
+        "title": "Sign in with Cookie-Editor",
+        "description": "1. Sign in on the **real** Amazon website (e.g. `https://www.amazon.in`) using your passkey, password, or OTP.\n2. Open **Cookie-Editor** → **Export** → **JSON** (or Header string) and paste it below.\n\n{error_detail}",
+        "data": {
+          "region": "Amazon Region",
+          "email": "Account label / email (optional)",
+          "cookie_or_url": "Cookie-Editor JSON / Header or /ap/maplanding URL"
+        }
+      },
+      "alexa_password": {
+        "title": "Sign in with Email + 52-char 2FA Key",
+        "description": "In Amazon → **Login & Security → 2-Step Verification → Authenticator App**, copy the **52-character secret key** and paste it below so Home Assistant can sign in and renew automatically.\n\n{error_detail}",
+        "data": {
+          "email": "Amazon Email",
+          "password": "Amazon Password",
+          "region": "Amazon Region",
+          "otp_secret": "52-character 2FA Authenticator Secret Key"
+        }
+      },
+      "ha_sync": {
+        "title": "Home Assistant Sync & Mobile App",
+        "description": "[![WhatsApp](https://img.shields.io/badge/WhatsApp-1fa855?style=flat-square&logo=whatsapp&logoColor=white)](https://whatsapp.com/channel/0029Va8zuwILCoX7PJQRD71K) [![Telegram](https://img.shields.io/badge/Telegram-1e96c8?style=flat-square&logo=telegram&logoColor=white)](https://t.me/Dostified) [![Instagram](https://img.shields.io/badge/Instagram-E4405F?style=flat-square&logo=instagram&logoColor=white)](https://www.instagram.com/Dostified) [![Facebook](https://img.shields.io/badge/Facebook-1877F2?style=flat-square&logo=facebook&logoColor=white)](https://www.facebook.com/Dostified) [![X](https://img.shields.io/badge/X-000000?style=flat-square&logo=x&logoColor=white)](https://twitter.com/dostified) [![YouTube](https://img.shields.io/badge/YouTube-FF0000?style=flat-square&logo=youtube&logoColor=white)](https://youtube.com/@Dostified)\n\nLink multiple Home Assistant homes into a resilient peer-to-peer mesh (if any home goes offline, the remaining homes keep talking directly), or pair the MS Smart Home mobile/desktop app.",
+        "menu_options": {
+          "ha_sync_create": "Link another home (create mesh code)",
+          "ha_sync_join": "Join existing home / mesh (enter code)",
+          "ha_sync_pair_app": "Pair MS Smart Home Mobile / Desktop App"
+        }
+      },
+      "ha_sync_pair_app": {
+        "title": "Pair Mobile / Desktop App",
+        "description": "Generate a one-time pairing code for the MS Smart Home phone or Windows app. Open the app → Add Service → MS Smart Home Assistant Integration, then paste this Home Assistant URL and pairing code.",
+        "data": {
+          "home_name": "Name of this home",
+          "url": "Official Home Assistant URL",
+          "sync_homekit": "Allow HomeKit Bridge sync"
+        }
+      },
+      "ha_sync_app_code": {
+        "title": "App Pairing Code & QR Code Ready",
+        "description": "Scan this QR code in MS Smart Home (Add Service → MS Smart Home Assistant Integration → Scan QR Code), or copy the URL and pairing code below. Expires in 24 hours and can be used once.",
+        "data": {
+          "qr_code": "Scan with MS Smart Home app",
+          "url": "Official Home Assistant URL",
+          "code": "One-time pairing code"
+        }
+      },
+      "ha_sync_create": {
+        "title": "First home",
+        "description": "The second home calls this home at the address below, so it must work from there. The simplest way is the free Tailscale add-on in both homes; its address starts with 100. The rules start here and this home is the controller until you choose otherwise. Automations are not shared. You can switch that on later under Configure > What else is synced.",
+        "data": {
+          "home_name": "Name of this home",
+          "url": "Address of this Home Assistant",
+          "sync_layout": "Sync rooms, names and dashboards",
+          "sync_homekit": "Use the same HomeKit bridges in both homes (also shares every device on them)",
+          "auto_share_bridge_devices": "Auto-share HomeKit Bridge devices",
+          "auto_share_dashboard_devices": "Auto-share dashboard devices"
+        }
+      },
+      "ha_sync_share": {
+        "title": "Devices of {home}",
+        "description": "Choose which devices of {home}, this home, the other home gets. The other home chooses its own list. You can change this at any time under Configure.",
+        "data": {
+          "share": "Share"
+        }
+      },
+      "ha_sync_devices": {
+        "title": "Devices to share",
+        "description": "To find a device, type a part of its name or room under Search and press Submit: the list then shows only those. Ticks you have made stay. To save, press Submit without changing the search.\n\nTicked: {count}. Shown in the list: {found}.\n\nTick what the other home may see and use. Everything else stays out of it.",
+        "data": {
+          "search": "Search",
+          "shared_items": "Devices of this home"
+        }
+      },
+      "ha_sync_add": {
+        "title": "Devices to share",
+        "description": "Press Add, search for a device by its name or room, and choose it. Do the same for the next one. To stop sharing a device, remove it with its x. Then press Submit.",
+        "data": {
+          "shared_items": "Shared devices"
+        }
+      },
+      "ha_sync_code": {
+        "title": "Your code",
+        "description": "Scan the QR code or copy the text code, press Submit here first, and then enter it in the second home or app. It works once and for 24 hours. Give it to nobody else: it opens this home's devices.",
+        "data": {
+          "qr_code": "Scan QR code",
+          "code": "Copy all of this code"
+        }
+      },
+      "ha_sync_join": {
+        "title": "Second home",
+        "description": "Paste the code from the first home. Nothing is changed yet.\n\n{error_detail}",
+        "data": {
+          "code": "Code from the first home",
+          "home_name": "Name of this home"
+        }
+      },
+      "ha_sync_confirm": {
+        "title": "Link with {name}?",
+        "description": "{name} shares {devices} devices and has {areas} rooms and {dashboards} dashboards. This home has {own_areas} rooms and {own_dashboards} dashboards.\n\nEach home gets the devices that the other one shares. Where the same dashboard, room or name differs, the one from {name} replaces the one here. A dashboard that is replaced is kept, outside the sidebar, with \"(before sync)\" in its name. From then on every change goes both ways, also deleting. Automations are not shared. You can switch that on later under Configure > What else is synced.",
+        "data": {
+          "sync_layout": "Sync rooms, names and dashboards",
+          "sync_homekit": "Use the same HomeKit bridges in both homes (also shares every device on them)",
+          "auto_share_bridge_devices": "Auto-share HomeKit Bridge devices",
+          "auto_share_dashboard_devices": "Auto-share dashboard devices"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Could not connect. Verify the device/service is reachable and try again.",
+      "invalid_auth": "Invalid credentials or verification code.",
+      "alexa_auth_failed": "Amazon sign-in did not complete — see the exact reason shown above.",
+      "qubo_login_limit": "Qubo login limit reached (ERR_SM_050). Open Qubo app → Settings → Logged In Devices, sign out an old device, and retry.",
+      "qubo_otp_limit": "Qubo OTP verification limit exhausted (ERR_SM_059). Wait 60 minutes or sign in with Email & Password.",
+      "tapo_account_locked": "TP-Link account is temporarily locked due to too many failed attempts. Wait and retry.",
+      "tapo_mfa_required": "TP-Link 2FA verification is required on this account. Approve/disable 2FA in the Tapo app and retry.",
+      "invalid_rtsp_url": "Invalid IP address or RTSP URL.",
+      "qr_pending": "QR login has not been approved yet. Approve it in the mobile app and click Submit again.",
+      "qr_expired": "QR code expired. A fresh QR code has been generated — please scan it and click Submit again.",
+      "qr_rejected": "QR login was declined in the mobile app. Please scan the new QR code to try again.",
+      "rtsp_login_needed": "This camera needs its username and password.",
+      "rtsp_login_refused": "The camera rejected the username or password. Check them before trying again, because cameras lock after a few wrong tries.",
+      "rtsp_off": "The camera is on, but its local video is off. Turn on RTSP or ONVIF in the camera maker's app, then try again.",
+      "rtsp_no_stream": "The camera answered but gave no video address. Turn on ONVIF in the camera maker's app, or type the full RTSP address from its manual.",
+      "invalid_channels": "Type camera numbers such as 1, 1-4 or 1,3.",
+      "bad_code": "This is not a complete code. Copy all of it, from MSSYNC1 to the end.",
+      "bad_address": "Type an address such as http://100.101.102.103:8123.",
+      "other_version": "The two homes have different versions of this integration. Update both to the same one.",
+      "code_expired": "The first home does not accept this code. It works once and for 24 hours. Create a new one in the first home: Configure > New code.",
+      "link_lost": "The other home stopped answering. Try again.",
+      "not_installed": "A Home Assistant answered, but Home Assistant Sync is not set up there. Finish the setup in the first home by pressing Submit below the code.",
+      "refused": "The other home refused the connection.",
+      "same_home": "This code was made in this same Home Assistant. Enter it in the other home.",
+      "rtsp_busy": "The camera hangs up before sending video. Close its live view in other apps, or wait 30 minutes if a wrong password was entered.",
+      "same_name": "Both homes have the same name. Give each its own, so you can tell them apart."
+    },
+    "abort": {
+      "already_configured": "This account or device is already configured.",
+      "cannot_connect": "Could not connect to the service."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Configure",
+        "menu_options": {
+          "sync_share": "Devices to share",
+          "camera_address": "Change the camera's address or login",
+          "camera_login": "Camera login for local video",
+          "devices": "Show or hide devices",
+          "sync_what": "What else is synced",
+          "sync_controller": "Which home runs the rules",
+          "sync_new_code": "Show QR code / New pairing code (pair another device)",
+          "sync_address": "Address of the first home",
+          "sync_names": "Names of the two homes",
+          "sync_same_rules": "Automations that both homes have"
+        }
+      },
+      "camera_login": {
+        "title": "Camera Login",
+        "description": "Enter the login of the camera or recorder itself, not of its app account. Hikvision recorder: admin and the recorder's password. EZVIZ camera: admin and the 6-letter code on its label. Tapo: the Camera Account from the Tapo app.",
+        "data": {
+          "camera": "Camera or recorder",
+          "username": "Username",
+          "password": "Password"
+        }
+      },
+      "devices": {
+        "title": "Manage Devices",
+        "description": "Account: {account}\n\nUncheck any device to hide and remove it from Home Assistant. Check it again anytime to restore it.",
+        "data": {
+          "enabled_devices": "Visible Devices in Home Assistant"
+        }
+      },
+      "camera_address": {
+        "title": "Camera Address",
+        "description": "Use this when the camera got a new address. Leave the password empty to keep the saved one.\n\n{error_detail}",
+        "data": {
+          "rtsp_url": "Address (IP or full RTSP address)",
+          "username": "Username",
+          "password": "Password"
+        }
+      },
+      "sync_what": {
+        "title": "What is synced",
+        "description": "Rooms, dashboards, automations and HomeKit are only synced when they are switched on in both homes.\n\nHomeKit bridges: a bridge that only one home has is made in the other one by itself. When you add a device to a bridge or take one off, in either home, the bridge in the other home changes too. The devices on these bridges are shared even when they are not ticked. If the other home has the same device itself, its own one is used.\n\n{bridges}",
+        "data": {
+          "sync_layout": "Sync rooms, names and dashboards",
+          "share_rules": "Share automations (off unless you switch it on)",
+          "sync_homekit": "Use the same HomeKit bridges in both homes (also shares every device on them)",
+          "auto_share_bridge_devices": "Auto-share HomeKit Bridge devices",
+          "auto_share_dashboard_devices": "Auto-share dashboard devices",
+          "bridges": "HomeKit bridges of this home to use in both"
+        }
+      },
+      "sync_share": {
+        "title": "Devices of {home}",
+        "description": "Choose which devices of {home}, this home, the other home gets. To change what the other home shares, open Configure there.\n\n{bridge}",
+        "data": {
+          "share": "Share"
+        }
+      },
+      "sync_devices": {
+        "title": "Devices to share",
+        "description": "To find a device, type a part of its name or room under Search and press Submit: the list then shows only those. Ticks you have made stay. To save, press Submit without changing the search.\n\nTicked: {count}. Shown in the list: {found}.\n\nTick what the other home may see and use. Everything else stays out of it. What you untick disappears from the other home at once, or as soon as it is connected again.\n\n{bridge}",
+        "data": {
+          "search": "Search",
+          "shared_items": "Devices of this home"
+        }
+      },
+      "sync_add": {
+        "title": "Devices to share",
+        "description": "Press Add, search for a device by its name or room, and choose it. Do the same for the next one. To stop sharing a device, remove it with its x. Then press Submit. What you remove disappears from the other home at once, or as soon as it is connected again.\n\n{bridge}",
+        "data": {
+          "shared_items": "Shared devices"
+        }
+      },
+      "sync_controller": {
+        "title": "Controller",
+        "description": "Only this home runs the rules. If it is off or cannot be reached for a minute, the other one takes over until it is back.",
+        "data": {
+          "controller": "Home that runs the rules"
+        }
+      },
+      "sync_new_code": {
+        "title": "Show QR Code / Pair Another Device",
+        "description": "Generate a fresh QR code and pairing code to pair another mobile app or Home Assistant. Contains both the URL and pairing code.",
+        "data": {
+          "url": "Address of this Home Assistant"
+        }
+      },
+      "sync_show_code": {
+        "title": "Scan QR Code or Copy Pairing Code",
+        "description": "Scan this QR code in MS Smart Home (QR Code mode) — it contains both the URL and pairing code and connects automatically. Valid once for 24 hours.",
+        "data": {
+          "qr_code": "Scan QR code",
+          "code": "Copy all of this code"
+        }
+      },
+      "sync_address": {
+        "title": "Address of the first home",
+        "description": "Use this when the first home got a new address.",
+        "data": {
+          "url": "Address"
+        }
+      },
+      "sync_names": {
+        "title": "Names of the two homes",
+        "description": "The new names appear in both homes at once, also behind the names of shared devices. If the other home is off, only the name of this home can be changed.",
+        "data": {
+          "home_name": "This home",
+          "peer_name": "The other home"
+        }
+      },
+      "sync_rules": {
+        "title": "Share automations?",
+        "description": "When it is on in both homes, each home gets the automations of the other one, and only one home runs each shared automation at a time.\n\nAn automation that both homes already have is never replaced by itself. Each home keeps its own version until you decide for that automation, and you are asked under Settings > Repairs.\n\nThe automations of {home} are saved first, in a file named automations_before_sync next to automations.yaml. {other} asks the same question when you switch it on there.",
+        "menu_options": {
+          "sync_rules_no": "No, keep automations separate",
+          "sync_rules_yes": "Yes, share automations"
+        }
+      },
+      "sync_same_rules": {
+        "title": "Automations that both homes have",
+        "description": "These automations are in {home} and in {other}, but each home has its own version. Nothing is replaced unless you choose it here: whatever you do not choose stays separate, and each home runs its own.\n\nThe replaced versions are saved first, in a file named automations_before_sync next to automations.yaml in that home.\n\n{names}",
+        "data": {
+          "use_mine": "Use the version of this home in both, and replace the one in the other home",
+          "use_theirs": "Use the version of the other home in both, and replace the one here"
+        }
+      }
+    },
+    "abort": {
+      "no_cameras": "No cameras were found yet. Try again in a minute.",
+      "not_linked": "The second home has not used the code yet."
+    },
+    "error": {
+      "cannot_connect": "Could not connect. Verify the device/service is reachable and try again.",
+      "rtsp_login_refused": "The camera rejected the username or password. Check them before trying again, because cameras lock after a few wrong tries.",
+      "rtsp_login_needed": "This camera needs its username and password.",
+      "rtsp_no_stream": "The camera answered but gave no video address. Turn on ONVIF in the camera maker's app, or type the full RTSP address from its manual.",
+      "bad_address": "Type an address such as http://100.101.102.103:8123.",
+      "other_version": "The two homes have different versions of this integration. Update both to the same one.",
+      "code_expired": "The first home does not accept this code. It works once and for 24 hours. Create a new one in the first home: Configure > New code.",
+      "link_lost": "The other home stopped answering. Try again.",
+      "not_installed": "A Home Assistant answered, but Home Assistant Sync is not set up there. Finish the setup in the first home by pressing Submit below the code.",
+      "refused": "The other home refused the connection.",
+      "rtsp_busy": "The camera hangs up before sending video. Close its live view in other apps, or wait 30 minutes if a wrong password was entered.",
+      "same_name": "Both homes have the same name. Give each its own, so you can tell them apart.",
+      "no_name": "Type a name for both homes.",
+      "both_chosen": "Choose one version, not both, for: {names}",
+      "not_replaced": "These stay separate, because they cannot run in the other home: {names}"
+    }
+  },
+  "selector": {
+    "sync_share": {
+      "options": {
+        "all": "All devices, also ones added later",
+        "pick": "Only the devices I tick in a list",
+        "add": "Only the devices I search for and add"
+      }
+    }
+  },
+  "issues": {
+    "share_automations": {
+      "title": "Share automations of {home}?",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Share automations of {home}?",
+            "description": "When it is on in both homes, each home gets the automations of the other one, and only one home runs each shared automation at a time.\n\nAn automation that both homes already have is never replaced by itself. Each home keeps its own version until you decide for that automation, and you are asked under Settings > Repairs.\n\nThe automations of {home} are saved first, in a file named automations_before_sync next to automations.yaml. {other} asks the same question when you switch it on there."
+          }
+        },
+        "abort": {
+          "not_linked": "The link to the other home is not set up any more."
+        }
+      }
+    },
+    "same_automations": {
+      "title": "{count} automations are in both homes: replace or keep separate?",
+      "fix_flow": {
+        "step": {
+          "same": {
+            "title": "Automations that both homes have",
+            "description": "These automations are in {home} and in {other}, but each home has its own version. Nothing is replaced unless you choose it here: whatever you do not choose stays separate, and each home runs its own.\n\nThe replaced versions are saved first, in a file named automations_before_sync next to automations.yaml in that home.\n\n{names}",
+            "data": {
+              "use_mine": "Use the version of this home in both, and replace the one in the other home",
+              "use_theirs": "Use the version of the other home in both, and replace the one here"
+            }
+          }
+        },
+        "error": {
+          "both_chosen": "Choose one version, not both, for: {names}",
+          "not_replaced": "These stay separate, because they cannot run in the other home: {names}",
+          "link_lost": "The other home stopped answering. Try again.",
+          "refused": "The other home refused the connection."
+        },
+        "abort": {
+          "not_linked": "The link to the other home is not set up any more."
+        }
+      }
+    }
+  }
+}
