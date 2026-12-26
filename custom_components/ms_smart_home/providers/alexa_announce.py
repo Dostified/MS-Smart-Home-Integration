@@ -213,11 +213,13 @@ class AlexaAnnounceView(HomeAssistantView):
                 "launch_app": f'Opening "{text}"!',
                 "voice_command": f'Sent command "{text}"!',
             }
+            err_msg = getattr(coord, "_last_action_error", "") or "Amazon did not accept the request."
             return web.json_response(
                 {
                     "ok": ok,
                     "mode": field,
-                    "detail": labels.get(field, "Sent!") if ok else "Amazon did not accept the request.",
+                    "detail": labels.get(field, "Sent!") if ok else err_msg,
+                    "error": "" if ok else err_msg,
                 },
                 status=200 if ok else 502,
             )
@@ -269,11 +271,13 @@ class AlexaAnnounceView(HomeAssistantView):
         if not message:
             return web.json_response({"ok": False, "error": "Type a message or record your voice first."}, status=400)
         ok = await coord.async_announce_text(device_id, message)
+        err_msg = getattr(coord, "_last_action_error", "") or "Amazon did not accept the announcement."
         return web.json_response(
             {
                 "ok": ok,
                 "mode": "text",
-                "detail": "Announcement sent!" if ok else "Amazon did not accept the announcement.",
+                "detail": "Announcement sent!" if ok else err_msg,
+                "error": "" if ok else err_msg,
             },
             status=200 if ok else 502,
         )

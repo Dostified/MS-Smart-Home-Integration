@@ -10,6 +10,7 @@ unified grouped devices (all controls for one physical device share one ``Device
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from datetime import timedelta
 import hashlib
@@ -93,6 +94,25 @@ _BROWSER_UA = (
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/131.0.0.0 Safari/537.36"
 )
+
+# Official Alexa iOS bridge User-Agent used by alexapy RequestProfile.WEB_API / DISCOVERY
+_PITANGUI_API_UA = (
+    "AppleWebKit PitanguiBridge/2.2.785556.0-"
+    "[HARDWARE=iPhone19_7][SOFTWARE=27.2.1][DEVICE=iPhone]"
+)
+
+_ALEXA_API_FALLBACK_HOST: dict[str, str] = {
+    "amazon.com": "https://na-api-alexa.amazon.com",
+    "amazon.ca": "https://na-api-alexa.amazon.com",
+    "amazon.co.uk": "https://eu-api-alexa.amazon.com",
+    "amazon.de": "https://eu-api-alexa.amazon.com",
+    "amazon.fr": "https://eu-api-alexa.amazon.com",
+    "amazon.it": "https://eu-api-alexa.amazon.com",
+    "amazon.es": "https://eu-api-alexa.amazon.com",
+    "amazon.in": "https://fe-api-alexa.amazon.com",
+    "amazon.co.jp": "https://fe-api-alexa.amazon.com",
+    "amazon.com.au": "https://fe-api-alexa.amazon.com",
+}
 
 _OAUTH_DEVICE_TYPE = "A2IVLV5VM2W81"
 _OAUTH_ASSOC_HANDLE = "amzn_dp_project_dee_ios"
@@ -279,19 +299,20 @@ def _extract_cookies_dict(jar: Any) -> dict[str, str]:
 
 def _seed_httpx_cookies(client: httpx.AsyncClient, cookies: dict[str, str], region: str) -> None:
     dom = _normalize_region(region)
+    domains = {f".{dom}", f"www.{dom}", f"alexa.{dom}", ".amazon.com"}
     for k, v in cookies.items():
         name = str(k).strip()
         if not name or v is None:
             continue
         val = str(v)
-        for target_domain in (f".{dom}", f"www.{dom}", f"alexa.{dom}"):
+        for target_domain in domains:
             client.cookies.set(name, val, domain=target_domain, path="/")
 
 
 def _build_api_headers(region: str, csrf: str = "") -> dict[str, str]:
     dom = _normalize_region(region)
     headers = {
-        "User-Agent": _BROWSER_UA,
+        "User-Agent": _PITANGUI_API_UA,
         "Accept": "application/json, text/plain, */*",
         "Accept-Language": _REGION_LANG.get(dom, "en-US,en;q=0.9"),
         "Origin": f"https://alexa.{dom}",
@@ -1044,7 +1065,8 @@ class AlexaCoordinator(ProviderCoordinator):
     provider_id = PROVIDER_ALEXA
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
-        super().__init__(hass, entry, update_interval=timedelta(seconds=30))
+        # Poll gently (90s) so we never exhaust Amazon's per-account rate limit (especially alongside alexa_media)
+        super().__init__(hass, entry, update_interval=timedelta(seconds=90))
         self._email = str(entry.data.get("email") or "").strip()
         self._password = str(entry.data.get("password") or "")
         self._region = _normalize_region(str(entry.data.get("region") or "amazon.in"))
@@ -1056,6 +1078,12 @@ class AlexaCoordinator(ProviderCoordinator):
             str(k): str(v) for k, v in (entry.data.get("cookies") or {}).items() if v is not None
         }
         self._http: httpx.AsyncClient | None = None
+        self._behavior_lock = asyncio.Lock()
+        self._last_behavior_ts: float = 0.0
+        self._first_devices_loaded = False
+        self._website_api_base: str = ""
+        self._np_command_supported: bool = True
+        self._player_poll_ts: float = 0.0
         self._raw_devices: dict[str, dict[str, Any]] = {}
         self._last_state: dict[str, dict[str, Any]] = {}
         self._pre_mute_vol: dict[str, int] = {}
@@ -1071,6 +1099,7 @@ class AlexaCoordinator(ProviderCoordinator):
         self._temp_map: dict[str, float | None] = {}
         self._repeat_map: dict[str, bool] = {}
         self._shuffle_map: dict[str, bool] = {}
+        self._last_action_error: str = ""
 
     def _ensure_http(self) -> httpx.AsyncClient:
         if self._http is None or self._http.is_closed:
@@ -1120,18 +1149,44 @@ class AlexaCoordinator(ProviderCoordinator):
             return loc
         return _REGION_DEFAULT_LOCALE.get(self._region, "en-IN")
 
+    async def _discover_website_api_base(self) -> str:
+        if self._website_api_base:
+            return self._website_api_base
+        try:
+            client = self._ensure_http()
+            r = await client.get(
+                f"https://alexa.{self._region}/api/endpoints",
+                headers=_build_api_headers(self._region, self._csrf),
+            )
+            self._sync_cookies_from_client(client)
+            if r.status_code == 200 and "json" in (r.headers.get("content-type") or "").lower():
+                api_url = str((r.json() or {}).get("websiteApiUrl") or "").strip().rstrip("/")
+                if api_url.startswith("https://"):
+                    self._website_api_base = api_url
+                    return api_url
+        except Exception as err:
+            _LOGGER.debug("Alexa /api/endpoints discovery skipped: %s", err)
+        self._website_api_base = _ALEXA_API_FALLBACK_HOST.get(self._region, f"https://alexa.{self._region}")
+        return self._website_api_base
+
     async def _alexa_request(
         self,
         method: str,
         path: str,
         *,
+        base_url: str = "",
         json_body: Any = None,
         params: dict[str, Any] | None = None,
         allow_retry: bool = True,
+        quiet_404: bool = False,
     ) -> tuple[bool, int, str]:
-        """Send an authenticated direct request to ``https://alexa.<region><path>`` and verify status."""
-        url = f"https://alexa.{self._region}{path}"
-        for attempt in range(2 if allow_retry else 1):
+        """Send an authenticated request to Alexa API with automatic 401 refresh & 429 exponential backoff."""
+        root = (base_url or f"https://alexa.{self._region}").rstrip("/")
+        url = f"{root}{path}"
+        backoff_delays = (2.2, 4.5, 8.0, 12.0) if allow_retry else ()
+        refreshed_auth = False
+
+        for attempt in range(len(backoff_delays) + 1):
             client = self._ensure_http()
             headers = _build_api_headers(self._region, self._csrf)
             if json_body is not None:
@@ -1143,13 +1198,34 @@ class AlexaCoordinator(ProviderCoordinator):
                 _LOGGER.warning("Alexa %s %s network error: %s", method, path, err)
                 return False, 0, str(err)
 
-            if resp.status_code in (401, 403) and attempt == 0 and allow_retry:
+            body_preview = (resp.text or "")[:240].strip()
+
+            if resp.status_code in (401, 403) and not refreshed_auth and allow_retry:
+                refreshed_auth = True
                 _LOGGER.info("Alexa %s %s returned HTTP %s; refreshing session cookies", method, path, resp.status_code)
                 if await self._refresh_session():
                     continue
-            body_preview = (resp.text or "")[:240].strip()
+
+            is_throttled = resp.status_code == 429 or (
+                resp.status_code == 400
+                and any(m in body_preview for m in ("Rate exceeded", "ThrottlingException", "Too many requests"))
+            )
+            if is_throttled and attempt < len(backoff_delays):
+                wait_s = backoff_delays[attempt]
+                _LOGGER.info(
+                    "Alexa %s %s throttled (HTTP %s); waiting %.1fs before retry %d/%d",
+                    method,
+                    path,
+                    resp.status_code,
+                    wait_s,
+                    attempt + 1,
+                    len(backoff_delays),
+                )
+                await asyncio.sleep(wait_s)
+                continue
+
             ok = resp.status_code in (200, 201, 202, 204) and "/ap/signin" not in str(resp.url)
-            if not ok:
+            if not ok and not (quiet_404 and resp.status_code == 404):
                 _LOGGER.warning(
                     "Alexa %s %s failed -> HTTP %s: %s",
                     method,
@@ -1158,7 +1234,7 @@ class AlexaCoordinator(ProviderCoordinator):
                     body_preview or "(empty body)",
                 )
             return ok, resp.status_code, body_preview
-        return False, 0, "retry exhausted"
+        return False, 429, "Rate exceeded: Too many requests"
 
     async def _send_sequence(
         self,
@@ -1166,57 +1242,83 @@ class AlexaCoordinator(ProviderCoordinator):
         op_type: str,
         operation_payload: dict[str, Any],
         *,
-        skill_id: str = "",
+        root_skill_id: str = "",
     ) -> tuple[bool, int, str]:
-        """Execute an Alexa behavior sequence via ``POST /api/behaviors/preview``."""
-        start_node: dict[str, Any] = {
+        """Execute an Alexa behavior sequence via ``POST /api/behaviors/preview`` (serialized & rate-spaced)."""
+        node_data: dict[str, Any] = {
             "@type": "com.amazon.alexa.behaviors.model.OpaquePayloadOperationNode",
             "type": op_type,
             "operationPayload": operation_payload,
         }
-        if skill_id:
-            start_node["skillId"] = skill_id
+        if root_skill_id:
+            node_data["skillId"] = root_skill_id
+        # Exact SerialNode envelope used by alexapy.run_behavior
         seq = {
             "@type": "com.amazon.alexa.behaviors.model.Sequence",
-            "startNode": start_node,
+            "startNode": {
+                "@type": "com.amazon.alexa.behaviors.model.SerialNode",
+                "nodesToExecute": [node_data],
+            },
         }
         body = {
             "behaviorId": "PREVIEW",
-            "sequenceJson": json.dumps(seq, separators=(",", ":")),
+            "sequenceJson": json.dumps(seq),
             "status": "ENABLED",
         }
-        return await self._alexa_request("POST", "/api/behaviors/preview", json_body=body)
+        async with self._behavior_lock:
+            elapsed = time.monotonic() - self._last_behavior_ts
+            if elapsed < 1.6 and self._last_behavior_ts > 0:
+                await asyncio.sleep(1.6 - elapsed)
+            ok, status, detail = await self._alexa_request("POST", "/api/behaviors/preview", json_body=body)
+            self._last_behavior_ts = time.monotonic()
+            return ok, status, detail
 
     async def _send_text_command(self, device_id: str, text: str) -> tuple[bool, int, str]:
         raw = self._raw_devices.get(device_id) or {}
         dt = str(raw.get("deviceType") or "")
         cid = await self._ensure_customer_id(device_id)
+        # Exact alexapy.run_custom payload: skillId MUST be inside operationPayload!
         payload = {
             "deviceType": dt,
             "deviceSerialNumber": device_id,
             "locale": self._device_locale(device_id),
             "customerId": cid,
+            "skillId": "amzn1.ask.1p.tellalexa",
             "text": text,
         }
-        return await self._send_sequence(
-            device_id,
-            "Alexa.TextCommand",
-            payload,
-            skill_id="amzn1.ask.1p.tellalexa",
-        )
+        return await self._send_sequence(device_id, "Alexa.TextCommand", payload)
 
     async def _send_speak(self, device_id: str, text_to_speak: str) -> tuple[bool, int, str]:
         raw = self._raw_devices.get(device_id) or {}
         dt = str(raw.get("deviceType") or "")
         cid = await self._ensure_customer_id(device_id)
+        # Exact alexapy.send_tts payload: skillId + target inside operationPayload
         payload = {
             "deviceType": dt,
             "deviceSerialNumber": device_id,
             "locale": self._device_locale(device_id),
             "customerId": cid,
             "textToSpeak": text_to_speak,
+            "target": {
+                "customerId": cid,
+                "devices": [{"deviceSerialNumber": device_id, "deviceTypeId": dt}],
+            },
+            "skillId": "amzn1.ask.1p.saysomething",
         }
         return await self._send_sequence(device_id, "Alexa.Speak", payload)
+
+    async def _send_stop_sequence(self, device_id: str) -> tuple[bool, int, str]:
+        raw = self._raw_devices.get(device_id) or {}
+        dt = str(raw.get("deviceType") or "")
+        cid = await self._ensure_customer_id(device_id)
+        # Exact alexapy.stop payload (uses devices list instead of top-level deviceSerialNumber)
+        payload = {
+            "locale": self._device_locale(device_id),
+            "customerId": cid,
+            "skillId": "amzn1.ask.1p.alexadevicecontrols",
+            "devices": [{"deviceSerialNumber": device_id, "deviceType": dt}],
+        }
+        return await self._send_sequence(device_id, "Alexa.DeviceControls.Stop", payload)
 
     async def _send_announcement(
         self,
@@ -1231,7 +1333,12 @@ class AlexaCoordinator(ProviderCoordinator):
         cid = await self._ensure_customer_id(device_id)
         speak_val = value if (not is_ssml or "<speak" in value) else f"<speak>{value}</speak>"
         display_body = "Voice Announcement" if is_ssml else value
+        # Exact alexapy.send_announcement payload: type is "AlexaAnnouncement" (no dot!) + skillId in operationPayload
         payload = {
+            "deviceType": dt,
+            "deviceSerialNumber": device_id,
+            "locale": self._device_locale(device_id),
+            "customerId": cid,
             "expireAfter": "PT5S",
             "content": [
                 {
@@ -1244,26 +1351,43 @@ class AlexaCoordinator(ProviderCoordinator):
                 "customerId": cid,
                 "devices": [{"deviceSerialNumber": device_id, "deviceTypeId": dt}],
             },
-            "customerId": cid,
+            "skillId": "amzn1.ask.1p.routines.messaging",
         }
-        return await self._send_sequence(device_id, "Alexa.Announcement", payload)
+        return await self._send_sequence(device_id, "AlexaAnnouncement", payload)
 
     async def _send_np_command(self, device_id: str, cmd_body: dict[str, Any]) -> tuple[bool, int, str]:
+        if not self._np_command_supported:
+            return False, 404, "np/command unavailable"
         raw = self._raw_devices.get(device_id) or {}
         dt = str(raw.get("deviceType") or "")
-        return await self._alexa_request(
-            "POST",
-            "/api/np/command",
-            params={"deviceSerialNumber": device_id, "deviceType": dt},
-            json_body=cmd_body,
+        q = {"deviceSerialNumber": device_id, "deviceType": dt}
+        ok, status, detail = await self._alexa_request(
+            "POST", "/api/np/command", params=q, json_body=cmd_body, quiet_404=True
         )
+        if ok:
+            return ok, status, detail
+        if status == 404:
+            api_base = await self._discover_website_api_base()
+            if api_base and api_base != f"https://alexa.{self._region}":
+                ok2, status2, detail2 = await self._alexa_request(
+                    "POST",
+                    "/api/np/command",
+                    base_url=api_base,
+                    params=q,
+                    json_body=cmd_body,
+                    quiet_404=True,
+                )
+                if ok2:
+                    return ok2, status2, detail2
+            self._np_command_supported = False
+        return ok, status, detail
 
     async def _set_volume_level(self, device_id: str, pct: int) -> tuple[bool, int, str]:
         raw = self._raw_devices.get(device_id) or {}
         dt = str(raw.get("deviceType") or "")
         cid = await self._ensure_customer_id(device_id)
         pct_clamped = max(0, min(100, int(pct)))
-        # Primary: Alexa.DeviceControls.Volume sequence (works across Echo Studio, Echo Dot, Show & most Fire TVs)
+        # Primary: Alexa.DeviceControls.Volume sequence
         ok, status, detail = await self._send_sequence(
             device_id,
             "Alexa.DeviceControls.Volume",
@@ -1275,16 +1399,9 @@ class AlexaCoordinator(ProviderCoordinator):
                 "value": pct_clamped,
             },
         )
-        if ok:
+        if ok or status == 429:
             return ok, status, detail
-        # Fallback 1: Direct Now Playing VolumeLevelCommand
-        ok2, status2, detail2 = await self._send_np_command(
-            device_id,
-            {"type": "VolumeLevelCommand", "volumeLevel": pct_clamped},
-        )
-        if ok2:
-            return ok2, status2, detail2
-        # Fallback 2: Voice TextCommand (handles Fire TV sticks that ignore Volume sequence when idle)
+        # Only fall back on non-429 errors (e.g. Fire TV models ignoring Volume sequence)
         return await self._send_text_command(device_id, f"set volume to {pct_clamped} percent")
 
     async def _refresh_session(self) -> bool:
@@ -1326,10 +1443,12 @@ class AlexaCoordinator(ProviderCoordinator):
     async def _fetch_devices_raw(self) -> list[dict[str, Any]]:
         client = self._ensure_http()
         headers = _build_api_headers(self._region, self._csrf)
+        cached_flag = "true" if self._first_devices_loaded else "false"
         resp = await client.get(
-            f"https://alexa.{self._region}/api/devices-v2/device?cached=false",
+            f"https://alexa.{self._region}/api/devices-v2/device?cached={cached_flag}",
             headers=headers,
         )
+        self._first_devices_loaded = True
         new_cookies = _extract_cookies_dict(client.cookies)
         if new_cookies.get("csrf"):
             self._csrf = new_cookies["csrf"]
@@ -1367,7 +1486,7 @@ class AlexaCoordinator(ProviderCoordinator):
     async def _refresh_extra_alexa_states(self, raw_list: list[dict[str, Any]]) -> None:
         """Best-effort fetch of DND, alarms, reminders, timers, notification volume, and temperature."""
         now = time.time()
-        if now - self._extra_poll_ts < 60.0 and self._extra_poll_ts > 0:
+        if now - self._extra_poll_ts < 180.0 and self._extra_poll_ts > 0:
             return
         self._extra_poll_ts = now
         client = self._ensure_http()
@@ -1453,6 +1572,11 @@ class AlexaCoordinator(ProviderCoordinator):
         await self._ensure_customer_id()
         await self._refresh_extra_alexa_states(raw_list)
 
+        now_ts = time.time()
+        should_poll_players = (now_ts - self._player_poll_ts >= 180.0) or self._player_poll_ts == 0.0
+        if should_poll_players:
+            self._player_poll_ts = now_ts
+
         records: dict[str, DeviceRecord] = {}
         for item in raw_list:
             if not isinstance(item, dict):
@@ -1482,7 +1606,7 @@ class AlexaCoordinator(ProviderCoordinator):
                     "artwork": "",
                 },
             )
-            if online and dev_type:
+            if should_poll_players and online and dev_type and family not in ("WHA", "VOX", "APPS"):
                 raw_state = await self._fetch_player_state(serial, dev_type)
                 if isinstance(raw_state, dict):
                     state_info = _normalize_device_state(raw_state)
@@ -1768,7 +1892,7 @@ class AlexaCoordinator(ProviderCoordinator):
                 ok, status, detail = await self._send_np_command(
                     device_id, {"type": "RepeatCommand", "repeat": enabled}
                 )
-                if not ok:
+                if not ok and status != 429:
                     ok, status, detail = await self._send_text_command(
                         device_id, "repeat on" if enabled else "repeat off"
                     )
@@ -1779,7 +1903,7 @@ class AlexaCoordinator(ProviderCoordinator):
                 ok, status, detail = await self._send_np_command(
                     device_id, {"type": "ShuffleCommand", "shuffle": enabled}
                 )
-                if not ok:
+                if not ok and status != 429:
                     ok, status, detail = await self._send_text_command(
                         device_id, "shuffle on" if enabled else "shuffle off"
                     )
@@ -1792,7 +1916,7 @@ class AlexaCoordinator(ProviderCoordinator):
                     f"/api/device-notification-state/{dev_type}/{device_id}",
                     json_body={"deviceSerialNumber": device_id, "deviceType": dev_type, "volumeLevel": pct},
                 )
-                if not ok:
+                if not ok and status != 429:
                     ok, status, detail = await self._send_text_command(
                         device_id, f"set alarm volume to {pct} percent"
                     )
@@ -1826,22 +1950,30 @@ class AlexaCoordinator(ProviderCoordinator):
                 ok, status, detail = await self._send_text_command(device_id, "restart")
             elif key == "media_play":
                 ok, status, detail = await self._send_np_command(device_id, {"type": "PlayCommand"})
+                if not ok and status != 429:
+                    ok, status, detail = await self._send_text_command(device_id, "resume")
                 if ok:
                     state["state"] = "playing"
             elif key == "media_pause":
                 ok, status, detail = await self._send_np_command(device_id, {"type": "PauseCommand"})
+                if not ok and status != 429:
+                    ok, status, detail = await self._send_stop_sequence(device_id)
                 if ok:
                     state["state"] = "paused"
             elif key == "media_stop":
-                ok, status, detail = await self._send_np_command(device_id, {"type": "PauseCommand"})
-                if not ok:
+                ok, status, detail = await self._send_stop_sequence(device_id)
+                if not ok and status != 429:
                     ok, status, detail = await self._send_text_command(device_id, "stop")
                 if ok:
                     state["state"] = "idle"
             elif key == "media_next":
                 ok, status, detail = await self._send_np_command(device_id, {"type": "NextCommand"})
+                if not ok and status != 429:
+                    ok, status, detail = await self._send_text_command(device_id, "next")
             elif key == "media_previous":
                 ok, status, detail = await self._send_np_command(device_id, {"type": "PreviousCommand"})
+                if not ok and status != 429:
+                    ok, status, detail = await self._send_text_command(device_id, "previous")
             elif key == "play_music":
                 query = str(value or "").strip()
                 self._last_text[(device_id, "play_music")] = query
@@ -1865,7 +1997,7 @@ class AlexaCoordinator(ProviderCoordinator):
                 self._last_text[(device_id, "announce")] = msg
                 if msg:
                     ok, status, detail = await self._send_announcement(device_id, msg)
-                    if not ok:
+                    if not ok and status != 429:
                         ok, status, detail = await self._send_speak(device_id, msg)
             elif key == "tts":
                 msg = str(value or "").strip()
@@ -1877,7 +2009,20 @@ class AlexaCoordinator(ProviderCoordinator):
                         "Amazon restricts two-way Drop-In calling to compatible Echo devices."
                     )
                 target_name = str(raw.get("accountName") or "")
-                ok, status, detail = await self._send_text_command(device_id, f"drop in on {target_name}")
+                cid = await self._ensure_customer_id(device_id)
+                ok, status, detail = await self._send_sequence(
+                    device_id,
+                    "Alexa.Notifications.DropIn",
+                    {
+                        "customerId": cid,
+                        "notificationMessage": f"Drop in on {target_name}",
+                        "alexaUrl": "#v2/comms/conversation-list?showDropInDialog=true",
+                        "title": "MS Smart Home Drop-In",
+                    },
+                    root_skill_id="amzn1.ask.1p.action.dropin",
+                )
+                if not ok and status != 429:
+                    ok, status, detail = await self._send_text_command(device_id, f"drop in on {target_name}")
             else:
                 return False
         except HomeAssistantError:
@@ -1920,7 +2065,7 @@ class AlexaCoordinator(ProviderCoordinator):
                     "sanitizedSearchPhrase": clean_q,
                 },
             )
-            if ok:
+            if ok or status == 429:
                 return ok, status, detail
             _LOGGER.debug("PlaySearchPhrase(%s) failed HTTP %s; falling back to TextCommand", pid, status)
 
@@ -1937,11 +2082,13 @@ class AlexaCoordinator(ProviderCoordinator):
         msg = (message or "").strip()
         if not msg:
             return False
+        self._last_action_error = ""
         if field == "play_music":
             self._music_provider[device_id] = (provider or "").strip().upper()
         try:
             return await self.async_send_command(device_id, field, msg)
         except HomeAssistantError as err:
+            self._last_action_error = str(err)
             _LOGGER.warning("Alexa text action %s failed on %s: %s", field, device_id, err)
             return False
 

@@ -416,25 +416,32 @@ async def async_xiaomi_api_call(
         session = async_get_clientsession(hass)
         primary_base = _HA_OAUTH_HOSTS.get(region, _HA_OAUTH_HOSTS["in"])
         candidates = list(dict.fromkeys([primary_base, _HA_OAUTH_HOSTS["sg"], _HA_OAUTH_HOSTS["cn"]]))
-        headers = {
-            "Authorization": f"Bearer {access_token}",
-            "X-Client-BizId": "haapi",
-            "X-Client-AppId": "2882303761520251711",
-            "Content-Type": "application/json",
-            "User-Agent": _USER_AGENT,
-        }
+        dev_id = str(creds.get("device_id") or "ha.0123456789abcdef0123456789abcdef")
+        if not dev_id.startswith("ha."):
+            dev_id = f"ha.{dev_id}"
         body_payload = dict(payload)
-        if path.startswith("/miotspec/") and "datasource" not in body_payload:
+        # Official XiaoMi/ha_xiaomi_home includes datasource=1 ONLY on /miotspec/prop/get (never on prop/set)
+        if path == "/miotspec/prop/get" and "datasource" not in body_payload:
             body_payload["datasource"] = 1
         last_obj: dict[str, Any] = {}
         last_err: Exception | None = None
         for ha_base in candidates:
+            host_name = urlsplit(ha_base).netloc
+            # CRITICAL: Xiaomi's official HA OAuth backend requires 'Authorization: Bearer<token>' (NO SPACE!)
+            headers = {
+                "Host": host_name,
+                "X-Client-BizId": "haapi",
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer{access_token}",
+                "X-Client-AppId": "2882303761520251711",
+                "User-Agent": f"ha_xiaomi_home/0.4.5 client/{dev_id}",
+            }
             try:
                 async with session.post(
                     f"{ha_base}{path}",
                     json=body_payload,
                     headers=headers,
-                    timeout=ClientTimeout(total=20),
+                    timeout=ClientTimeout(total=25),
                 ) as resp:
                     if resp.status == 401:
                         last_err = XiaomiAuthError("Xiaomi OAuth token expired; please re-authenticate.")
@@ -443,8 +450,10 @@ async def async_xiaomi_api_call(
                     obj = json.loads(_strip_xiaomi_prefix(text)) if text else {}
                     if isinstance(obj, dict):
                         last_obj = obj
-                        if obj.get("code") in (2, 3, 9):
-                            last_err = XiaomiAuthError("Xiaomi OAuth token expired; please re-authenticate.")
+                        if obj.get("code") in (2, 3, 9, 401):
+                            last_err = XiaomiAuthError(
+                                f"Xiaomi OAuth token rejected (code {obj.get('code')}: {obj.get('message')})."
+                            )
                             continue
                         if obj.get("code") == 0 or "result" in obj:
                             return obj
@@ -516,6 +525,7 @@ class XiaomiHomeCoordinator(ProviderCoordinator):
             "service_token": str(entry.data.get("service_token") or ""),
             "access_token": str(entry.data.get("access_token") or ""),
             "refresh_token": str(entry.data.get("refresh_token") or ""),
+            "redirect_uri": str(entry.data.get("redirect_uri") or "http://homeassistant.local:8123"),
             "region": str(entry.data.get("region") or "in").lower(),
             "device_id": str(entry.data.get("device_id") or _device_id_token()),
         }
@@ -528,6 +538,25 @@ class XiaomiHomeCoordinator(ProviderCoordinator):
         self._prop_values: dict[str, dict[str, Any]] = {}
 
     async def _relogin_if_needed(self) -> bool:
+        # 1. OAuth refresh_token renewal
+        if self._creds.get("refresh_token") and not self._creds.get("ssecurity"):
+            try:
+                from .xiaomi_oauth import async_refresh_oauth_token
+
+                refreshed = await async_refresh_oauth_token(
+                    self.hass,
+                    refresh_token=self._creds["refresh_token"],
+                    region=self._creds["region"],
+                    redirect_uri=self._creds.get("redirect_uri") or "http://homeassistant.local:8123",
+                    oauth_device_id=self._creds.get("device_id") or "",
+                )
+                if refreshed and refreshed.get("access_token"):
+                    self._creds.update(refreshed)
+                    self.update_entry_data(refreshed)
+                    return True
+            except Exception as err:
+                _LOGGER.warning("Xiaomi OAuth token refresh failed: %s", err)
+        # 2. Password re-login
         if not self._password or not self._creds.get("username"):
             return False
         try:
@@ -611,17 +640,59 @@ class XiaomiHomeCoordinator(ProviderCoordinator):
             return None
         return self._resolve_camera_stream_url(device_id, meta)
 
+    async def _fetch_oauth_device_list(self) -> list[dict[str, Any]]:
+        """Fetch full Xiaomi device list via OAuth v2 ``homeroom/gethome`` + ``home/device_list_page``."""
+        dids: list[str] = []
+        try:
+            home_res = await self._call(
+                "/homeroom/gethome",
+                {"limit": 150, "fetch_share": True, "fetch_share_dev": True, "plat_form": 0, "app_ver": 9},
+            )
+            h_result = home_res.get("result") or {}
+            for key in ("homelist", "share_home_list"):
+                for home in h_result.get(key) or []:
+                    if not isinstance(home, dict):
+                        continue
+                    for d in home.get("dids") or []:
+                        if d and str(d) not in dids:
+                            dids.append(str(d))
+                    for room in home.get("roomlist") or []:
+                        if isinstance(room, dict):
+                            for d in room.get("dids") or []:
+                                if d and str(d) not in dids:
+                                    dids.append(str(d))
+        except Exception as err:
+            _LOGGER.debug("Xiaomi homeroom/gethome lookup skipped: %s", err)
+
+        collected: dict[str, dict[str, Any]] = {}
+        batches: list[list[str]] = [dids[i : i + 150] for i in range(0, len(dids), 150)] if dids else []
+        batches.append([])  # Always include dids=[] pass to catch shared / ungrouped devices
+        for batch in batches:
+            start_did: str | None = None
+            for _page in range(10):
+                req_body: dict[str, Any] = {
+                    "limit": 200,
+                    "get_split_device": True,
+                    "get_third_device": True,
+                    "dids": batch,
+                }
+                if start_did:
+                    req_body["start_did"] = start_did
+                res = await self._call("/home/device_list_page", req_body)
+                r_obj = res.get("result") or {}
+                for item in r_obj.get("list") or []:
+                    if isinstance(item, dict) and item.get("did"):
+                        collected[str(item["did"])] = item
+                next_did = r_obj.get("next_start_did")
+                if r_obj.get("has_more") and next_did:
+                    start_did = str(next_did)
+                else:
+                    break
+        return list(collected.values())
+
     async def _async_update_data(self) -> dict[str, DeviceRecord]:
         if self._creds.get("access_token") and not self._creds.get("ssecurity"):
-            # Official Xiaomi OAuth v2 API uses paginated device_list_page first
-            res = await self._call("/home/device_list_page", {"limit": 200})
-            raw_list = (res.get("result") or {}).get("list") or []
-            if not raw_list:
-                res2 = await self._call(
-                    "/home/device_list",
-                    {"getVirtualModel": False, "getHuamiDevices": 0},
-                )
-                raw_list = (res2.get("result") or {}).get("list") or []
+            raw_list = await self._fetch_oauth_device_list()
         else:
             res = await self._call(
                 "/home/device_list",

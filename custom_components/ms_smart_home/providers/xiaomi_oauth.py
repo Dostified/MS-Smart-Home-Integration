@@ -3,14 +3,18 @@
 Xiaomi's public Home Assistant OAuth app (``client_id=2882303761520251711``) strictly
 whitelists ``http://homeassistant.local:8123/api/webhook/...`` as its ``redirect_uri``.
 Using any custom domain (like ``https://redmi.dostified.com/api/ms_smart_home/...``) makes
-Xiaomi reject the request with a "wrong URL" error.
+Xiaomi reject the authorize request with a "wrong URL" error.
 
-This module registers a Home Assistant webhook matching that exact official format and
-also keeps a fallback endpoint at ``/api/ms_smart_home/xiaomi_oauth/{flow_id}``.
+Key contract details verified against ``XiaoMi/ha_xiaomi_home`` (``miot_cloud.py``):
+- Regional OAuth host MUST be queried FIRST (India ``in`` -> ``i2.ha.api.io.mi.com``; China ``cn`` -> ``ha.api.io.mi.com``)
+  so single-use authorization codes are never burned against the wrong region.
+- ``client_id`` inside ``get_token``'s JSON ``data`` parameter MUST be an integer (``2882303761520251711``)
+  and include the matching ``device_id`` (``ha.<32-char-hex>``).
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import secrets
@@ -32,8 +36,9 @@ DATA_OAUTH_SESSIONS = "ms_smart_home_xiaomi_oauth_sessions"
 OAUTH_PATH = "/api/ms_smart_home/xiaomi_oauth"
 # Official Xiaomi Home Assistant public OAuth app ID & registered redirect origin
 XIAOMI_OAUTH_CLIENT_ID = "2882303761520251711"
+XIAOMI_OAUTH_CLIENT_ID_INT = 2882303761520251711
 OFFICIAL_REDIRECT_BASE = "http://homeassistant.local:8123"
-_OAUTH_TOKEN_URL = "https://ha.api.io.mi.com/app/v2/ha/oauth/get_token"
+_OAUTH_TOKEN_URL_CN = "https://ha.api.io.mi.com/app/v2/ha/oauth/get_token"
 _OAUTH_REGION_MAP = {
     "in": "i2",
     "i2": "i2",
@@ -44,80 +49,145 @@ _OAUTH_REGION_MAP = {
 }
 
 
+def get_xiaomi_ha_device_id(hass: HomeAssistant, region: str = "in") -> str:
+    """Build a deterministic ``ha.<32-hex>`` OAuth client device_id for this HA instance."""
+    seed = f"{hass.config.config_dir}.{region.lower()}"
+    return f"ha.{hashlib.sha256(seed.encode('utf-8')).hexdigest()[:32]}"
+
+
+def _token_urls_for_region(region: str) -> list[str]:
+    reg = (region or "in").strip().lower()
+    if reg == "cn":
+        return [_OAUTH_TOKEN_URL_CN, "https://sg.ha.api.io.mi.com/app/v2/ha/oauth/get_token"]
+    prefix = _OAUTH_REGION_MAP.get(reg, "i2")
+    regional = f"https://{prefix}.ha.api.io.mi.com/app/v2/ha/oauth/get_token"
+    # Always query the selected regional host FIRST so single-use codes aren't consumed by cn!
+    return list(dict.fromkeys([regional, _OAUTH_TOKEN_URL_CN]))
+
+
+async def _fetch_xiaomi_profile_nick(hass: HomeAssistant, access_token: str, ua: str) -> str:
+    session = async_get_clientsession(hass)
+    try:
+        async with session.get(
+            "https://open.account.xiaomi.com/user/profile",
+            params={"clientId": XIAOMI_OAUTH_CLIENT_ID, "token": access_token},
+            headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": ua},
+            timeout=ClientTimeout(total=12),
+        ) as resp:
+            body = await resp.json(content_type=None)
+        if isinstance(body, dict) and body.get("code") == 0 and isinstance(body.get("data"), dict):
+            nick = str(body["data"].get("miliaoNick") or body["data"].get("unionId") or "").strip()
+            if nick:
+                return nick
+    except Exception as err:
+        _LOGGER.debug("Xiaomi user/profile lookup skipped: %s", err)
+    return ""
+
+
 async def async_exchange_oauth_code(
     hass: HomeAssistant,
     code: str,
     redirect_uri: str,
     region: str = "in",
+    oauth_device_id: str = "",
 ) -> dict[str, Any]:
     """Exchange Xiaomi OAuth authorization code for ``access_token`` / ``refresh_token``."""
-    data = {
-        "client_id": XIAOMI_OAUTH_CLIENT_ID,
-        "redirect_uri": redirect_uri,
-        "code": code.strip(),
+    reg = (region or "in").strip().lower()
+    dev_id = oauth_device_id or get_xiaomi_ha_device_id(hass, reg)
+    ua = f"ha_xiaomi_home/0.4.5 client/{dev_id}"
+    req_headers = {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "User-Agent": ua,
     }
     session = async_get_clientsession(hass)
-    host_prefix = _OAUTH_REGION_MAP.get((region or "in").lower())
-    region_host = (
-        f"https://{host_prefix}.ha.api.io.mi.com/app/v2/ha/oauth/get_token"
-        if host_prefix
-        else _OAUTH_TOKEN_URL
-    )
-    req_headers = {
-        "content-type": "application/x-www-form-urlencoded",
-        "X-Client-BizId": "haapi",
-        "X-Client-AppId": XIAOMI_OAUTH_CLIENT_ID,
-    }
+    clean_code = code.strip()
+    redirect_candidates = list(dict.fromkeys([redirect_uri, OFFICIAL_REDIRECT_BASE]))
     last_err = "Could not exchange Xiaomi OAuth code for token."
-    for url in dict.fromkeys([_OAUTH_TOKEN_URL, region_host]):
-        try:
-            async with session.get(
-                url,
-                params={"data": json.dumps(data)},
-                headers=req_headers,
-                timeout=ClientTimeout(total=20),
-            ) as resp:
-                body = await resp.json(content_type=None)
-            result = body.get("result") if isinstance(body, dict) else None
-            if isinstance(result, dict) and result.get("access_token"):
-                return {
-                    "access_token": str(result["access_token"]),
-                    "refresh_token": str(result.get("refresh_token") or ""),
-                    "user_id": str(result.get("union_id") or result.get("open_id") or result.get("user_id") or "xiaomi"),
-                    "username": str(result.get("union_id") or result.get("open_id") or "xiaomi"),
-                    "region": region or "in",
-                    "auth_type": "oauth",
-                }
-            # Try redirect_uri = OFFICIAL_REDIRECT_BASE if Xiaomi expects base origin
-            if redirect_uri != OFFICIAL_REDIRECT_BASE:
-                data_base = {**data, "redirect_uri": OFFICIAL_REDIRECT_BASE}
+
+    for url in _token_urls_for_region(reg):
+        for r_uri in redirect_candidates:
+            data_payload = {
+                "client_id": XIAOMI_OAUTH_CLIENT_ID_INT,
+                "redirect_uri": r_uri,
+                "code": clean_code,
+                "device_id": dev_id,
+            }
+            try:
                 async with session.get(
                     url,
-                    params={"data": json.dumps(data_base)},
+                    params={"data": json.dumps(data_payload)},
                     headers=req_headers,
                     timeout=ClientTimeout(total=20),
-                ) as resp2:
-                    body2 = await resp2.json(content_type=None)
-                res2 = body2.get("result") if isinstance(body2, dict) else None
-                if isinstance(res2, dict) and res2.get("access_token"):
+                ) as resp:
+                    body = await resp.json(content_type=None)
+                result = body.get("result") if isinstance(body, dict) else None
+                if isinstance(body, dict) and body.get("code") == 0 and isinstance(result, dict) and result.get("access_token"):
+                    acc = str(result["access_token"])
+                    ref = str(result.get("refresh_token") or "")
+                    uid = str(result.get("union_id") or result.get("open_id") or result.get("user_id") or "xiaomi")
+                    nick = await _fetch_xiaomi_profile_nick(hass, acc, ua)
                     return {
-                        "access_token": str(res2["access_token"]),
-                        "refresh_token": str(res2.get("refresh_token") or ""),
-                        "user_id": str(res2.get("union_id") or res2.get("open_id") or res2.get("user_id") or "xiaomi"),
-                        "username": str(res2.get("union_id") or res2.get("open_id") or "xiaomi"),
-                        "region": region or "in",
+                        "access_token": acc,
+                        "refresh_token": ref,
+                        "user_id": uid,
+                        "username": nick or uid,
+                        "region": reg,
+                        "device_id": dev_id,
+                        "redirect_uri": r_uri,
                         "auth_type": "oauth",
                     }
-                if isinstance(res2, dict) and res2.get("error_description"):
-                    last_err = f"{res2['error_description']} (code {res2.get('error')})"
-                    continue
-            if isinstance(result, dict) and result.get("error_description"):
-                last_err = f"{result['error_description']} (code {result.get('error')})"
-            else:
-                last_err = str((body or {}).get("description") or (body or {}).get("message") or f"HTTP {resp.status}")
-        except Exception as exc:
-            last_err = str(exc)
+                if isinstance(result, dict) and result.get("error_description"):
+                    err_code = result.get("error")
+                    last_err = f"{result['error_description']} (code {err_code})"
+                    # Code 96013 = invalid/already-used authorization code; try alternate redirect_uri only if mismatch
+                    if err_code == 96013 and r_uri == redirect_uri:
+                        continue
+                else:
+                    last_err = str((body or {}).get("description") or (body or {}).get("message") or f"HTTP {resp.status}")
+            except Exception as exc:
+                last_err = str(exc)
     raise RuntimeError(last_err)
+
+
+async def async_refresh_oauth_token(
+    hass: HomeAssistant,
+    refresh_token: str,
+    region: str = "in",
+    redirect_uri: str = OFFICIAL_REDIRECT_BASE,
+    oauth_device_id: str = "",
+) -> dict[str, str] | None:
+    """Refresh an expired Xiaomi OAuth ``access_token`` using ``refresh_token``."""
+    clean_ref = (refresh_token or "").strip()
+    if not clean_ref:
+        return None
+    reg = (region or "in").strip().lower()
+    dev_id = oauth_device_id or get_xiaomi_ha_device_id(hass, reg)
+    ua = f"ha_xiaomi_home/0.4.5 client/{dev_id}"
+    session = async_get_clientsession(hass)
+    for url in _token_urls_for_region(reg):
+        for r_uri in dict.fromkeys([redirect_uri or OFFICIAL_REDIRECT_BASE, OFFICIAL_REDIRECT_BASE]):
+            data_payload = {
+                "client_id": XIAOMI_OAUTH_CLIENT_ID_INT,
+                "redirect_uri": r_uri,
+                "refresh_token": clean_ref,
+            }
+            try:
+                async with session.get(
+                    url,
+                    params={"data": json.dumps(data_payload)},
+                    headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": ua},
+                    timeout=ClientTimeout(total=20),
+                ) as resp:
+                    body = await resp.json(content_type=None)
+                result = body.get("result") if isinstance(body, dict) else None
+                if isinstance(body, dict) and body.get("code") == 0 and isinstance(result, dict) and result.get("access_token"):
+                    return {
+                        "access_token": str(result["access_token"]),
+                        "refresh_token": str(result.get("refresh_token") or clean_ref),
+                    }
+            except Exception as exc:
+                _LOGGER.debug("Xiaomi OAuth token refresh failed on %s: %s", url, exc)
+    return None
 
 
 def _ensure_fallback_view(hass: HomeAssistant) -> None:
@@ -158,9 +228,9 @@ async def _process_callback(hass: HomeAssistant, flow_id: str, request: web.Requ
 
     async def _resume() -> None:
         try:
-            await hass.config_entries.flow.async_configure(flow_id, {"code": code})
+            await hass.config_entries.flow.async_configure(flow_id, {"redirect_url": str(request.url)})
         except Exception as exc:
-            _LOGGER.warning("Could not resume Xiaomi OAuth flow %s: %s", flow_id, exc)
+            _LOGGER.debug("Xiaomi OAuth auto-resume note (%s): %s", flow_id, exc)
 
     hass.async_create_task(_resume())
     active_base = str(session.get("active_base_url") or "").rstrip("/")
@@ -184,6 +254,9 @@ def register_oauth_session(
 ) -> str:
     """Register an official-format webhook and return the exact Xiaomi OAuth2 authorize URL."""
     _ensure_fallback_view(hass)
+    reg = (region or "in").strip().lower()
+    dev_id = get_xiaomi_ha_device_id(hass, reg)
+    state = hashlib.sha1(f"d={dev_id}.{flow_id}".encode("utf-8")).hexdigest()
     webhook_id = f"ms_smart_home_xiaomi_{secrets.token_hex(8)}"
     try:
         ha_webhook.async_register(
@@ -203,7 +276,9 @@ def register_oauth_session(
     sessions = hass.data.setdefault(DATA_OAUTH_SESSIONS, {})
     sessions[flow_id] = {
         "flow_id": flow_id,
-        "region": region or "in",
+        "region": reg,
+        "device_id": dev_id,
+        "state": state,
         "webhook_id": webhook_id,
         "redirect_uri": redirect_uri,
         "active_base_url": base_url.rstrip("/") if base_url else "",
@@ -214,13 +289,19 @@ def register_oauth_session(
     query = urlencode(
         {
             "redirect_uri": redirect_uri,
-            "client_id": XIAOMI_OAUTH_CLIENT_ID,
+            "client_id": XIAOMI_OAUTH_CLIENT_ID_INT,
             "response_type": "code",
-            "state": flow_id,
+            "device_id": dev_id,
+            "state": state,
+            "skip_confirm": False,
             "_locale": "en_US",
         }
     )
     return f"https://account.xiaomi.com/oauth2/authorize?{query}"
+
+
+def get_oauth_session(hass: HomeAssistant, flow_id: str) -> dict[str, Any] | None:
+    return hass.data.get(DATA_OAUTH_SESSIONS, {}).get(flow_id)
 
 
 def pop_oauth_session(hass: HomeAssistant, flow_id: str) -> dict[str, Any] | None:

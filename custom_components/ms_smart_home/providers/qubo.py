@@ -113,6 +113,21 @@ def _parse_jwt_sub(jwt: str) -> str:
     return ""
 
 
+def _decode_jwt_expiry_ms(jwt: str) -> int:
+    parts = jwt.split(".")
+    if len(parts) < 2:
+        return 0
+    try:
+        padded = parts[1] + "=" * (-len(parts[1]) % 4)
+        obj = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        exp = obj.get("exp")
+        if isinstance(exp, (int, float)) and exp > 0:
+            return int(float(exp) * 1000)
+    except Exception:
+        pass
+    return 0
+
+
 def _unwrap_data(root: dict[str, Any]) -> dict[str, Any]:
     d = root.get("data")
     if isinstance(d, dict):
@@ -179,13 +194,19 @@ def _extract_auth(
         or ""
     )
     raw_exp = tok_obj.get("expiresIn") or tok_obj.get("expires_in") or data.get("expiresIn") or data.get("expires_in") or root.get("expiresIn")
-    try:
-        exp_sec = int(float(raw_exp)) if raw_exp is not None else 3600
-    except (TypeError, ValueError):
-        exp_sec = 3600
-    if exp_sec <= 0:
-        exp_sec = 3600
-    sub_key = str(data.get("subscriberKey") or tok_obj.get("subscriberKey") or fallback_sub or access)
+    jwt_exp_ms = _decode_jwt_expiry_ms(access)
+    if jwt_exp_ms > 0:
+        expiry_ms = jwt_exp_ms
+    else:
+        try:
+            exp_sec = int(float(raw_exp)) if raw_exp is not None else 3600
+        except (TypeError, ValueError):
+            exp_sec = 3600
+        if exp_sec <= 0:
+            exp_sec = 3600
+        expiry_ms = int(time.time() * 1000) + exp_sec * 1000
+    # Authenticated Qubo REST requests require Subscriber-Key == current accessToken (never a stale OTP token).
+    sub_key = str(data.get("subscriberKey") or tok_obj.get("subscriberKey") or access or fallback_sub)
     return {
         "email": email or str(data.get("email") or ""),
         "phone": phone,
@@ -195,7 +216,7 @@ def _extract_auth(
         "refresh_token": refresh,
         "user_uuid": uid,
         "subscriber_key": sub_key,
-        "token_expiry_ms": int(time.time() * 1000) + exp_sec * 1000,
+        "token_expiry_ms": expiry_ms,
     }
 
 
@@ -488,7 +509,7 @@ def _headers(
     if include_identity:
         if user_uuid:
             h["User-UUID"] = user_uuid
-        sub = subscriber_key or access_token
+        sub = access_token or subscriber_key
         if sub:
             h["Subscriber-Key"] = sub
     else:
@@ -737,7 +758,11 @@ async def async_qubo_phone_verify_otp(
     except (ClientError, TimeoutError) as err:
         raise QuboAuthError("cannot_connect", f"Could not reach Qubo server: {err}") from err
 
-    d_obj = _unwrap_data(raw)
+    # /user/phone/verify can return multiple account profiles; prefer the profile carrying an email.
+    candidates: list[dict[str, Any]] = []
+    if isinstance(raw.get("data"), list):
+        candidates = [x for x in raw["data"] if isinstance(x, dict)]
+    d_obj = next((c for c in candidates if c.get("email")), None) or _unwrap_data(raw)
     temp_tok = str(d_obj.get("accessToken") or d_obj.get("token") or d_obj.get("subscriberKey") or raw.get("token") or "")
     uid = str(d_obj.get("userUUID") or d_obj.get("userUuid") or d_obj.get("uuid") or d_obj.get("userId") or raw.get("userUUID") or _parse_jwt_sub(temp_tok) or "")
     profiles = d_obj.get("profiles") or raw.get("profiles") or d_obj.get("emailProfiles") or []
@@ -765,7 +790,7 @@ async def async_qubo_phone_verify_otp(
                     ex_data, ex_raw_text = await _read_json_safe(resp2)
                     ex_status = resp2.status
                     if resp2.status in range(200, 300) and ex_data:
-                        parsed = _extract_auth(ex_data, source_device_id, email=target_user if "@" in target_user else "", phone=num, isd=isd, fallback_uid=uid, fallback_sub=temp_tok)
+                        parsed = _extract_auth(ex_data, source_device_id, email=target_user if "@" in target_user else "", phone=num, isd=isd, fallback_uid=uid)
                         if parsed["access_token"]:
                             return parsed
                     _LOGGER.warning(
@@ -796,12 +821,15 @@ class QuboCoordinator(ProviderCoordinator):
         self._access_token = str(entry.data.get("access_token", ""))
         self._refresh_token = str(entry.data.get("refresh_token", ""))
         self._user_uuid = str(entry.data.get("user_uuid", ""))
-        self._subscriber_key = str(entry.data.get("subscriber_key", ""))
+        # Auto-heal any entry where an older build saved a temporary OTP token in subscriber_key!
+        self._subscriber_key = self._access_token or str(entry.data.get("subscriber_key", ""))
         self._device_id = str(entry.data.get("source_device_id") or generate_qubo_device_id())
+        jwt_exp = _decode_jwt_expiry_ms(self._access_token)
         try:
-            self._token_expiry_ms = int(entry.data.get("token_expiry_ms") or 0)
+            saved_exp = int(entry.data.get("token_expiry_ms") or 0)
         except (TypeError, ValueError):
-            self._token_expiry_ms = 0
+            saved_exp = 0
+        self._token_expiry_ms = jwt_exp or saved_exp
         if not _looks_like_user_id(self._user_uuid):
             # Older versions saved the token kind ("USER") as the account id, so every renewal was refused.
             self._user_uuid = (
@@ -890,27 +918,28 @@ class QuboCoordinator(ProviderCoordinator):
         session = async_get_clientsession(self.hass)
         refresh_url = f"{BASE_URL}/sms/api/v1/sp/{SP_ID}/users/{self._user_uuid}/auth/refresh"
         refresh_body = {"accessToken": self._access_token, "refreshToken": self._refresh_token}
-        # Exact parity with QuboCloudClient.ensureValidToken:
-        # try WITHOUT expired Bearer first (some gateways reject expired Bearer on refresh), then WITH Bearer.
         last_status = 0
         last_code = ""
         last_msg = ""
-        for include_bearer in (False, True):
+        for include_bearer in (True, False):
+            hdrs = _headers(
+                self._device_id,
+                self._access_token if include_bearer else "",
+                self._user_uuid,
+                self._access_token,
+                include_identity=True,
+            )
             try:
                 async with session.post(
                     refresh_url,
                     json=refresh_body,
-                    headers=self._hdrs(include_bearer=include_bearer),
+                    headers=hdrs,
                     timeout=ClientTimeout(total=15),
                 ) as resp:
                     last_status = resp.status
                     data, raw_text = await _read_json_safe(resp)
                     if resp.status in range(200, 300) and data:
-                        # Keep a Subscriber-Key of its own; one that only mirrored the old token follows the new one.
-                        own_key = "" if self._subscriber_key == self._access_token else self._subscriber_key
-                        upd = _extract_auth(
-                            data, self._device_id, fallback_uid=self._user_uuid, fallback_sub=own_key
-                        )
+                        upd = _extract_auth(data, self._device_id, fallback_uid=self._user_uuid)
                         if upd["access_token"]:
                             self._store_session(upd)
                             _LOGGER.info("Qubo session token refreshed successfully")
@@ -928,14 +957,12 @@ class QuboCoordinator(ProviderCoordinator):
         )
         return False if 400 <= last_status < 500 and last_status not in (408, 429) else None
 
-    async def _request(self, method: str, path: str, body: Any = None) -> tuple[int, Any]:
+    async def _request(self, method: str, path: str, body: Any = None, quiet_404: bool = False) -> tuple[int, Any]:
         session = async_get_clientsession(self.hass)
         await self._ensure_token(force=False)
         for attempt in range(2):
             used_token = self._access_token
             hdrs = self._hdrs()
-            if body is None and method.upper() in ("GET", "DELETE"):
-                hdrs.pop("Content-Type", None)
             try:
                 async with session.request(
                     method, f"{BASE_URL}{path}", json=body, headers=hdrs, timeout=ClientTimeout(total=20)
@@ -953,7 +980,7 @@ class QuboCoordinator(ProviderCoordinator):
                         raw_text = await resp.text()
                     except Exception:
                         raw_text = ""
-                    if resp.status >= 400:
+                    if resp.status >= 400 and not (quiet_404 and resp.status == 404):
                         _LOGGER.warning(
                             "Qubo %s %s -> HTTP %s: %s",
                             method,
@@ -1028,24 +1055,32 @@ class QuboCoordinator(ProviderCoordinator):
 
     async def _async_update_data(self) -> dict[str, DeviceRecord]:
         units_path = f"/unit-entity-management/api/v1/sp/{SP_ID}/units"
-        code, u_json = await self._request("GET", units_path)
+        code, u_json = await self._request("GET", units_path, quiet_404=True)
         if code == 404:
-            # Repair user_uuid / refresh token once in case Qubo returns 404 for a stale account session.
+            # Repair user_uuid / subscriber_key & force-refresh once; if still 404, try silent email login.
             repaired_uid = _parse_jwt_sub(self._access_token) or _parse_jwt_sub(self._refresh_token)
             if repaired_uid and repaired_uid != self._user_uuid:
                 self._user_uuid = repaired_uid
                 self.update_entry_data({"user_uuid": repaired_uid})
+            self._subscriber_key = self._access_token
             if await self._ensure_token(force=True, refused_token=self._access_token):
-                code, u_json = await self._request("GET", units_path)
+                code, u_json = await self._request("GET", units_path, quiet_404=True)
+            if code == 404 and await self._silent_login():
+                code, u_json = await self._request("GET", units_path, quiet_404=True)
         if code == 401 and not self._sign_in_needed:
-            # Qubo could not be reached to renew the session, or the next background sign-in is still due.
             raise UpdateFailed("Qubo session could not be renewed yet; trying again")
         if code == 401:
             raise ConfigEntryAuthFailed("Qubo session expired (HTTP 401). Please re-authenticate.")
         if code == 404 and isinstance(u_json, dict):
-            msg = _extract_error_message(u_json, str(u_json.get("_raw") or "")).lower()
             err_code = _extract_error_code(u_json).upper()
-            if ("unit" in msg and "not found" in msg) or ("no unit" in msg) or err_code in ("ERR_UNIT_001", "ERR_NO_UNITS"):
+            msg = _extract_error_message(u_json, str(u_json.get("_raw") or ""))
+            # If the account was logged in via an unfinalized OTP token (no refresh_token & ERR_UNKNOWN_001), prompt re-auth.
+            if not self._refresh_token and err_code == "ERR_UNKNOWN_001":
+                raise ConfigEntryAuthFailed(
+                    "Qubo OTP session needs to be re-linked with Email & Password (or fresh OTP)."
+                )
+            msg_l = msg.lower()
+            if ("unit" in msg_l and "not found" in msg_l) or ("no unit" in msg_l) or err_code in ("ERR_UNIT_001", "ERR_NO_UNITS"):
                 _LOGGER.info("Qubo account reports no units yet (%s); returning empty list", err_code or msg)
                 return {}
         if code not in range(200, 300) or not isinstance(u_json, dict):
@@ -1053,27 +1088,23 @@ class QuboCoordinator(ProviderCoordinator):
             suffix = f": {detail}" if detail else ""
             raise UpdateFailed(f"Failed to load Qubo units (HTTP {code}){suffix}")
 
-        unit_ids: list[str] = []
-        for u in _extract_array(u_json, "units", "data"):
-            if isinstance(u, dict):
-                uid = str(u.get("unitUUID") or u.get("unitUuid") or u.get("uuid") or u.get("id") or "")
-                if uid and uid not in unit_ids:
-                    unit_ids.append(uid)
-
+        units_raw = [u for u in _extract_array(u_json, "units", "data") if isinstance(u, dict)]
         found: list[dict[str, Any]] = []
-        for unit_uuid in unit_ids:
-            dc, d_json = await self._request("GET", f"/unit-entity-management/api/v1/sp/{SP_ID}/units/{unit_uuid}/devices")
-            if dc not in range(200, 300) or not isinstance(d_json, dict):
-                continue
-            for obj in _extract_array(d_json, "devices", "data"):
+        seen_devs: set[str] = set()
+
+        def _ingest_device_list(items: list[Any], unit_uuid: str, default_entity: str = "") -> None:
+            for obj in items:
                 if not isinstance(obj, dict):
                     continue
-                dev_uuid = str(obj.get("deviceUUID") or obj.get("deviceUuid") or obj.get("dUUID") or obj.get("uuid") or obj.get("id") or "")
-                if not dev_uuid:
+                dev_uuid = str(
+                    obj.get("deviceUUID") or obj.get("deviceUuid") or obj.get("dUUID") or obj.get("uuid") or obj.get("id") or ""
+                )
+                if not dev_uuid or dev_uuid in seen_devs:
                     continue
                 ident = identify_qubo_device(obj)
                 if ident is None:
                     continue
+                seen_devs.add(dev_uuid)
                 model, product, kind = ident
                 online_flag = obj.get("isOnline") if isinstance(obj.get("isOnline"), bool) else (
                     obj.get("online") if isinstance(obj.get("online"), bool) else (str(obj.get("status") or "").lower() not in ("offline", "disconnected", "false", "0"))
@@ -1081,7 +1112,9 @@ class QuboCoordinator(ProviderCoordinator):
                 found.append({
                     "device_uuid": dev_uuid,
                     "unit_uuid": unit_uuid,
-                    "entity_uuid": str(obj.get("entityUUID") or obj.get("entityUuid") or obj.get("eUUID") or obj.get("entityId") or dev_uuid),
+                    "entity_uuid": str(
+                        obj.get("entityUUID") or obj.get("entityUuid") or obj.get("eUUID") or obj.get("entityId") or default_entity or dev_uuid
+                    ),
                     "name": next((str(obj[k]) for k in NAME_FIELDS if obj.get(k)), "Qubo Device"),
                     "model": model,
                     "product": product,
@@ -1089,6 +1122,54 @@ class QuboCoordinator(ProviderCoordinator):
                     "online": online_flag,
                     "attrs": parse_shadow(obj),
                 })
+
+        unit_404_count = 0
+        for u in units_raw:
+            unit_uuid = str(u.get("unitUUID") or u.get("unitUuid") or u.get("uuid") or u.get("id") or "")
+            if not unit_uuid:
+                continue
+            # 1. Devices embedded directly inside /units response
+            _ingest_device_list(_extract_array(u, "devices"), unit_uuid)
+            # 2. Primary /units/{unit_uuid}/devices endpoint
+            dc, d_json = await self._request(
+                "GET",
+                f"/unit-entity-management/api/v1/sp/{SP_ID}/units/{unit_uuid}/devices",
+                quiet_404=True,
+            )
+            if dc in range(200, 300) and isinstance(d_json, dict):
+                _ingest_device_list(_extract_array(d_json, "devices", "data"), unit_uuid)
+                continue
+            if dc == 404:
+                unit_404_count += 1
+                # Fallback: check entities inside this unit via /entities/{entity_uuid}/devices/self
+                for ent in _extract_array(u, "entities"):
+                    if not isinstance(ent, dict):
+                        continue
+                    ent_uuid = str(ent.get("entityUUID") or ent.get("uuid") or ent.get("id") or "")
+                    _ingest_device_list(_extract_array(ent, "devices"), unit_uuid, ent_uuid)
+                    if ent_uuid:
+                        ec, e_json = await self._request(
+                            "GET",
+                            f"/unit-entity-management/api/v1/sp/{SP_ID}/units/{unit_uuid}/entities/{ent_uuid}/devices/self",
+                            quiet_404=True,
+                        )
+                        if ec in range(200, 300) and isinstance(e_json, dict):
+                            _ingest_device_list(_extract_array(e_json, "devices", "data"), unit_uuid, ent_uuid)
+
+        # If every unit returned 404 on /devices and 0 devices were found, try one forced token refresh before next poll
+        if units_raw and not found and unit_404_count == len(units_raw):
+            if await self._ensure_token(force=True, refused_token=self._access_token):
+                for u in units_raw:
+                    unit_uuid = str(u.get("unitUUID") or u.get("unitUuid") or u.get("uuid") or u.get("id") or "")
+                    if not unit_uuid:
+                        continue
+                    dc, d_json = await self._request(
+                        "GET",
+                        f"/unit-entity-management/api/v1/sp/{SP_ID}/units/{unit_uuid}/devices",
+                        quiet_404=True,
+                    )
+                    if dc in range(200, 300) and isinstance(d_json, dict):
+                        _ingest_device_list(_extract_array(d_json, "devices", "data"), unit_uuid)
 
         shadows = await self._fetch_shadows(found)
         now = time.monotonic()
