@@ -1010,6 +1010,7 @@ class AlexaCoordinator(ProviderCoordinator):
         self._apis: dict[str, Any] = {}
         self._raw_devices: dict[str, dict[str, Any]] = {}
         self._last_state: dict[str, dict[str, Any]] = {}
+        self._last_text: dict[tuple[str, str], str] = {}
 
     def _ensure_http(self) -> httpx.AsyncClient:
         if self._http is None or self._http.is_closed:
@@ -1256,22 +1257,40 @@ class AlexaCoordinator(ProviderCoordinator):
                     key="play_music",
                     name="Play Music / Search Song",
                     platform="text",
-                    value="",
+                    value=self._last_text.get((serial, "play_music"), ""),
                     icon="mdi:music-note-plus",
+                ),
+                "send_play_music": ControlSpec(
+                    key="send_play_music",
+                    name="Search & Play Song",
+                    platform="button",
+                    icon="mdi:magnify",
                 ),
                 "voice_command": ControlSpec(
                     key="voice_command",
                     name="Voice Command",
                     platform="text",
-                    value="",
+                    value=self._last_text.get((serial, "voice_command"), ""),
                     icon="mdi:microphone-message",
+                ),
+                "send_voice_command": ControlSpec(
+                    key="send_voice_command",
+                    name="Send Voice Command",
+                    platform="button",
+                    icon="mdi:send",
                 ),
                 "announce": ControlSpec(
                     key="announce",
                     name="Announcement / Notification",
                     platform="text",
-                    value="",
+                    value=self._last_text.get((serial, "announce"), ""),
                     icon="mdi:bullhorn",
+                ),
+                "send_announce": ControlSpec(
+                    key="send_announce",
+                    name="Send Announcement",
+                    platform="button",
+                    icon="mdi:send",
                 ),
             }
             if fire_tv:
@@ -1279,8 +1298,14 @@ class AlexaCoordinator(ProviderCoordinator):
                     key="launch_app",
                     name="Launch App",
                     platform="text",
-                    value="",
+                    value=self._last_text.get((serial, "launch_app"), ""),
                     icon="mdi:application-export",
+                )
+                controls["send_launch_app"] = ControlSpec(
+                    key="send_launch_app",
+                    name="Send Launch App",
+                    platform="button",
+                    icon="mdi:send",
                 )
             else:
                 controls["drop_in"] = ControlSpec(
@@ -1357,20 +1382,46 @@ class AlexaCoordinator(ProviderCoordinator):
                 await api.previous()
             elif key == "play_music":
                 query = str(value or "").strip()
+                self._last_text[(device_id, "play_music")] = query
                 if query:
                     await _async_run_voice(api, query if query.lower().startswith("play ") else f"play {query}")
+            elif key == "send_play_music":
+                query = str(self._last_text.get((device_id, "play_music")) or "").strip()
+                if not query:
+                    raise HomeAssistantError("Type a song name in 'Play Music / Search Song' first.")
+                await _async_run_voice(api, query if query.lower().startswith("play ") else f"play {query}")
             elif key == "launch_app":
                 app = str(value or "").strip()
+                self._last_text[(device_id, "launch_app")] = app
                 if app:
                     await _async_run_voice(api, app if app.lower().startswith("open ") else f"open {app}")
+            elif key == "send_launch_app":
+                app = str(self._last_text.get((device_id, "launch_app")) or "").strip()
+                if not app:
+                    raise HomeAssistantError("Type an app name in 'Launch App' first.")
+                await _async_run_voice(api, app if app.lower().startswith("open ") else f"open {app}")
             elif key == "voice_command":
                 cmd = str(value or "").strip()
+                self._last_text[(device_id, "voice_command")] = cmd
                 if cmd:
                     await _async_run_voice(api, cmd)
+            elif key == "send_voice_command":
+                cmd = str(self._last_text.get((device_id, "voice_command")) or "").strip()
+                if not cmd:
+                    raise HomeAssistantError("Type a command in 'Voice Command' first.")
+                await _async_run_voice(api, cmd)
             elif key == "announce":
                 msg = str(value or "").strip()
+                self._last_text[(device_id, "announce")] = msg
                 if msg:
                     await api.send_announcement(msg)
+            elif key == "send_announce":
+                msg = str(self._last_text.get((device_id, "announce")) or "").strip()
+                if not msg:
+                    raise HomeAssistantError(
+                        "Type an announcement message in 'Announcement / Notification' or record your voice first."
+                    )
+                await api.send_announcement(msg)
             elif key == "tts":
                 msg = str(value or "").strip()
                 if msg:
@@ -1391,6 +1442,48 @@ class AlexaCoordinator(ProviderCoordinator):
 
         self.async_set_updated_data(self.data or {})
         return True
+
+    async def async_send_text_action(self, device_id: str, field: str, message: str) -> bool:
+        """Execute any Alexa / Fire TV text action (announce, play_music, launch_app, voice_command)."""
+        if field not in ("announce", "play_music", "launch_app", "voice_command"):
+            return False
+        msg = (message or "").strip()
+        if not msg:
+            return False
+        return await self.async_send_command(device_id, field, msg)
+
+    async def async_announce_text(self, device_id: str, message: str) -> bool:
+        """Send a text announcement to an Echo or Fire TV device."""
+        return await self.async_send_text_action(device_id, "announce", message)
+
+    async def async_announce_audio_url(
+        self, device_id: str, audio_url: str, fallback_text: str = ""
+    ) -> dict[str, Any]:
+        """Play a recorded voice MP3 announcement via Alexa SSML (with text fallback)."""
+        api = self._apis.get(device_id)
+        if api is None:
+            return {"ok": False, "error": "Device not ready."}
+        ssml = f'<audio src="{audio_url}"/>'
+        try:
+            await api.send_announcement(ssml, title="Voice Announcement")
+            return {"ok": True, "mode": "audio", "detail": "Recorded voice announcement sent!"}
+        except Exception as err:
+            _LOGGER.warning("Alexa SSML audio announcement failed on %s: %s", device_id, err)
+            try:
+                await api.send_tts(ssml)
+                return {"ok": True, "mode": "audio", "detail": "Recorded voice clip played!"}
+            except Exception as err2:
+                _LOGGER.warning("Alexa SSML TTS fallback failed on %s: %s", device_id, err2)
+        if fallback_text.strip():
+            ok = await self.async_announce_text(device_id, fallback_text.strip())
+            return {
+                "ok": ok,
+                "mode": "text_fallback",
+                "detail": "Sent your spoken words via Alexa voice."
+                if ok
+                else "Could not send announcement.",
+            }
+        return {"ok": False, "error": "Amazon rejected the audio clip URL."}
 
     async def async_shutdown(self) -> None:
         await self._reset_alexapy_login()
