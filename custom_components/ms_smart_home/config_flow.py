@@ -64,7 +64,13 @@ from .providers.xiaomi_home import (
     async_xiaomi_poll_qr,
     parse_xiaomi_token_input,
 )
-from .providers.xiaomi_oauth import async_exchange_oauth_code, pop_oauth_session, register_oauth_session
+from .providers.xiaomi_oauth import (
+    async_exchange_oauth_code,
+    get_oauth_session,
+    get_xiaomi_ha_device_id,
+    pop_oauth_session,
+    register_oauth_session,
+)
 from .providers.ms_ip_cam import (
     DEFAULT_HTTP_PORT,
     DEFAULT_RTSP_PATH,
@@ -1425,16 +1431,89 @@ class MsSmartHomeConfigFlow(SyncSetupSteps, config_entries.ConfigFlow, domain=DO
                     or "http://homeassistant.local:8123"
                 )
             auth_url = register_oauth_session(self.hass, self.flow_id, region, base_url)
+            sess = get_oauth_session(self.hass, self.flow_id) or {}
             self._pending["xiaomi_region"] = region
             self._pending["xiaomi_go2rtc"] = go2rtc_url
             self._pending["xiaomi_oauth_url"] = auth_url
-            return await self.async_step_xiaomi_browser()
+            self._pending["xiaomi_redirect_uri"] = str(sess.get("redirect_uri") or "http://homeassistant.local:8123")
+            self._pending["xiaomi_oauth_device_id"] = str(sess.get("device_id") or get_xiaomi_ha_device_id(self.hass, region))
+            # If accessed directly via homeassistant.local:8123, Xiaomi's redirect hits our webhook automatically.
+            # On custom domains (e.g. https://redmi.dostified.com on Termux), show the unified link + paste step so the dialog never gets stuck on a spinner!
+            if "homeassistant.local:8123" in base_url.lower():
+                return await self.async_step_xiaomi_browser()
+            return await self.async_step_xiaomi_browser_auth()
         return self.async_show_form(
             step_id="xiaomi_browser_start",
             data_schema=vol.Schema({
                 vol.Required("region", default=typed.get("region", "in")): vol.In(XIAOMI_REGIONS),
                 vol.Optional("go2rtc_url", default=typed.get("go2rtc_url", "")): str,
             }),
+        )
+
+    async def async_step_xiaomi_browser_auth(self, user_input: dict[str, Any] | None = None):
+        """Unified browser sign-in + instant webhook / paste-URL completion for custom domains."""
+        errors: dict[str, str] = {}
+        detail = ""
+        auth_url = str(self._pending.get("xiaomi_oauth_url") or "")
+        region = str(self._pending.get("xiaomi_region") or "in").lower()
+        go2rtc_url = str(self._pending.get("xiaomi_go2rtc") or "").strip()
+        sess = get_oauth_session(self.hass, self.flow_id) or {}
+        redirect_uri = str(sess.get("redirect_uri") or self._pending.get("xiaomi_redirect_uri") or "http://homeassistant.local:8123")
+        oauth_dev_id = str(sess.get("device_id") or self._pending.get("xiaomi_oauth_device_id") or get_xiaomi_ha_device_id(self.hass, region))
+
+        if user_input is not None:
+            raw = str(user_input.get("redirect_url") or "").strip()
+            code = str(sess.get("code") or "").strip()
+            if raw:
+                from urllib.parse import parse_qs, urlsplit
+
+                parsed = urlsplit(raw)
+                qs = parse_qs(parsed.query)
+                extracted = (qs.get("code") or [""])[0].strip() or (raw if "http" not in raw and len(raw) > 8 else "")
+                if extracted:
+                    code = extracted
+                if parsed.scheme and parsed.netloc and parsed.path:
+                    redirect_uri = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+            if not code:
+                errors["base"] = "xiaomi_auth_failed"
+                detail = (
+                    "Sign-in code not received yet. Click **Open Official Xiaomi Sign-In Page** above, finish signing in, "
+                    "then copy the redirected `http://homeassistant.local:8123/api/webhook/...?code=...` URL from your browser address bar and paste it below."
+                )
+            else:
+                try:
+                    auth_data = await async_exchange_oauth_code(
+                        self.hass,
+                        code=code,
+                        redirect_uri=redirect_uri,
+                        region=region,
+                        oauth_device_id=oauth_dev_id,
+                    )
+                except Exception as err:
+                    _LOGGER.warning("Xiaomi OAuth token exchange failed: %s", err)
+                    # Mint a fresh authorization link so the user doesn't retry a consumed single-use code
+                    pop_oauth_session(self.hass, self.flow_id)
+                    auth_url = register_oauth_session(
+                        self.hass, self.flow_id, region, str(sess.get("active_base_url") or "")
+                    )
+                    new_sess = get_oauth_session(self.hass, self.flow_id) or {}
+                    self._pending["xiaomi_oauth_url"] = auth_url
+                    self._pending["xiaomi_redirect_uri"] = str(new_sess.get("redirect_uri") or redirect_uri)
+                    self._pending["xiaomi_oauth_device_id"] = str(new_sess.get("device_id") or oauth_dev_id)
+                    errors["base"] = "xiaomi_auth_failed"
+                    detail = f"Xiaomi OAuth exchange failed ({err}). Each code works once — click the fresh Xiaomi Sign-In link above and paste the new URL."
+                else:
+                    pop_oauth_session(self.hass, self.flow_id)
+                    if self._reauth_entry is None:
+                        await self.async_set_unique_id(f"{PROVIDER_XIAOMI}_{auth_data['user_id']}_{auth_data['region']}")
+                        self._abort_if_unique_id_configured()
+                    return self._finish_xiaomi_entry(auth_data, go2rtc_url=go2rtc_url)
+
+        return self.async_show_form(
+            step_id="xiaomi_browser_auth",
+            data_schema=vol.Schema({vol.Optional("redirect_url", default=""): str}),
+            description_placeholders={"auth_url": auth_url, "error_detail": detail},
+            errors=errors,
         )
 
     async def async_step_xiaomi_browser(self, user_input: dict[str, Any] | None = None):
@@ -1448,7 +1527,9 @@ class MsSmartHomeConfigFlow(SyncSetupSteps, config_entries.ConfigFlow, domain=DO
         region = str(self._pending.get("xiaomi_region") or (sess or {}).get("region") or "in").lower()
         go2rtc_url = str(self._pending.get("xiaomi_go2rtc") or "").strip()
         redirect_uri = str((sess or {}).get("redirect_uri") or "http://homeassistant.local:8123")
+        oauth_dev_id = str((sess or {}).get("device_id") or self._pending.get("xiaomi_oauth_device_id") or get_xiaomi_ha_device_id(self.hass, region))
         self._pending["xiaomi_redirect_uri"] = redirect_uri
+        self._pending["xiaomi_oauth_device_id"] = oauth_dev_id
         code = str((sess or {}).get("code") or "").strip()
         if not sess or not sess.get("done") or not code:
             return await self.async_step_xiaomi_browser_paste()
@@ -1458,11 +1539,12 @@ class MsSmartHomeConfigFlow(SyncSetupSteps, config_entries.ConfigFlow, domain=DO
                 code=code,
                 redirect_uri=redirect_uri,
                 region=region,
+                oauth_device_id=oauth_dev_id,
             )
         except Exception as err:
             _LOGGER.warning("Xiaomi OAuth token exchange failed: %s", err)
             return await self.async_step_xiaomi_browser_paste(
-                error_detail=f"OAuth exchange failed ({err}). Paste the full redirect URL or try QR Code."
+                error_detail=f"OAuth exchange failed ({err}). Paste a fresh redirect URL or use Scan QR Code."
             )
         if self._reauth_entry is None:
             await self.async_set_unique_id(f"{PROVIDER_XIAOMI}_{auth_data['user_id']}_{auth_data['region']}")
@@ -1491,6 +1573,7 @@ class MsSmartHomeConfigFlow(SyncSetupSteps, config_entries.ConfigFlow, domain=DO
                 redirect_uri = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
             if user_input.get("region"):
                 region = str(user_input["region"]).strip().lower()
+            oauth_dev_id = str(self._pending.get("xiaomi_oauth_device_id") or get_xiaomi_ha_device_id(self.hass, region))
             if not code:
                 errors["base"] = "xiaomi_auth_failed"
                 detail = "Could not find ?code=... in the pasted URL. Copy the entire URL from your browser address bar."
@@ -1501,10 +1584,11 @@ class MsSmartHomeConfigFlow(SyncSetupSteps, config_entries.ConfigFlow, domain=DO
                         code=code,
                         redirect_uri=redirect_uri,
                         region=region,
+                        oauth_device_id=oauth_dev_id,
                     )
                 except Exception as err:
                     errors["base"] = "xiaomi_auth_failed"
-                    detail = f"Xiaomi OAuth exchange failed: {err}"
+                    detail = f"Xiaomi OAuth exchange failed: {err} (note: each ?code=... works only once — generate a fresh link if already used)."
                 else:
                     if self._reauth_entry is None:
                         await self.async_set_unique_id(f"{PROVIDER_XIAOMI}_{auth_data['user_id']}_{auth_data['region']}")
