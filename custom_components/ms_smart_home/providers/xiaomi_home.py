@@ -54,6 +54,31 @@ _REGION_HOSTS: dict[str, str] = {
     "ru": "https://ru.api.io.mi.com/app",
 }
 
+# Verified Xiaomi Home Assistant OAuth v2 hosts (note: India uses "i2", NOT "in" — in.ha.api.io.mi.com does not exist in DNS!)
+_HA_OAUTH_HOSTS: dict[str, str] = {
+    "in": "https://i2.ha.api.io.mi.com/app/v2",
+    "i2": "https://i2.ha.api.io.mi.com/app/v2",
+    "sg": "https://sg.ha.api.io.mi.com/app/v2",
+    "de": "https://de.ha.api.io.mi.com/app/v2",
+    "us": "https://us.ha.api.io.mi.com/app/v2",
+    "ru": "https://ru.ha.api.io.mi.com/app/v2",
+    "cn": "https://ha.api.io.mi.com/app/v2",
+}
+
+
+def _extract_service_token(resp: Any) -> str:
+    """Extract ``serviceToken`` cookie from response or any intermediate redirect hop."""
+    if "serviceToken" in resp.cookies:
+        return str(resp.cookies["serviceToken"].value)
+    for hop in (*resp.history, resp):
+        if "serviceToken" in hop.cookies:
+            return str(hop.cookies["serviceToken"].value)
+        for sc in hop.headers.getall("Set-Cookie", []):
+            m = re.search(r"serviceToken=([^;]+)", sc)
+            if m:
+                return m.group(1)
+    return ""
+
 _MIOT_SPEC_BASE = "https://miot-spec.org/miot-spec-v2"
 _USER_AGENT = (
     "Android-7.1.1-1.0.0-ONEPLUS A3010-136-123456789012345 "
@@ -222,14 +247,7 @@ async def async_xiaomi_poll_qr(hass: HomeAssistant, challenge: dict[str, Any]) -
         timeout=ClientTimeout(total=20),
         allow_redirects=True,
     ) as resp2:
-        if "serviceToken" in resp2.cookies:
-            service_token = str(resp2.cookies["serviceToken"].value)
-        if not service_token:
-            for sc in resp2.headers.getall("Set-Cookie", []):
-                m = re.search(r"serviceToken=([^;]+)", sc)
-                if m:
-                    service_token = m.group(1)
-                    break
+        service_token = _extract_service_token(resp2)
     if not service_token:
         raise XiaomiAuthError("Xiaomi did not return a session token after QR approval.")
     return {
@@ -366,16 +384,7 @@ async def async_xiaomi_login(
             timeout=ClientTimeout(total=20),
             allow_redirects=True,
         ) as resp3:
-            service_token = ""
-            if "serviceToken" in resp3.cookies:
-                service_token = str(resp3.cookies["serviceToken"].value)
-            if not service_token:
-                # Fallback parse Set-Cookie header
-                for sc in resp3.headers.getall("Set-Cookie", []):
-                    m = re.search(r"serviceToken=([^;]+)", sc)
-                    if m:
-                        service_token = m.group(1)
-                        break
+            service_token = _extract_service_token(resp3)
         if not service_token:
             raise XiaomiAuthError("Xiaomi did not return a serviceToken cookie.")
 
@@ -405,11 +414,8 @@ async def async_xiaomi_api_call(
     access_token = str(creds.get("access_token") or "")
     if access_token and not creds.get("ssecurity"):
         session = async_get_clientsession(hass)
-        ha_base = (
-            f"https://{region}.ha.api.io.mi.com/app/v2"
-            if region in ("in", "sg", "de", "us", "ru")
-            else "https://ha.api.io.mi.com/app/v2"
-        )
+        primary_base = _HA_OAUTH_HOSTS.get(region, _HA_OAUTH_HOSTS["in"])
+        candidates = list(dict.fromkeys([primary_base, _HA_OAUTH_HOSTS["sg"], _HA_OAUTH_HOSTS["cn"]]))
         headers = {
             "Authorization": f"Bearer {access_token}",
             "X-Client-BizId": "haapi",
@@ -417,14 +423,39 @@ async def async_xiaomi_api_call(
             "Content-Type": "application/json",
             "User-Agent": _USER_AGENT,
         }
-        async with session.post(f"{ha_base}{path}", json=payload, headers=headers, timeout=ClientTimeout(total=20)) as resp:
-            if resp.status == 401:
-                raise XiaomiAuthError("Xiaomi OAuth token expired; please re-authenticate.")
-            text = await resp.text()
-            obj = json.loads(_strip_xiaomi_prefix(text)) if text else {}
-            if isinstance(obj, dict) and obj.get("code") in (2, 3):
-                raise XiaomiAuthError("Xiaomi OAuth token expired; please re-authenticate.")
-            return obj if isinstance(obj, dict) else {}
+        body_payload = dict(payload)
+        if path.startswith("/miotspec/") and "datasource" not in body_payload:
+            body_payload["datasource"] = 1
+        last_obj: dict[str, Any] = {}
+        last_err: Exception | None = None
+        for ha_base in candidates:
+            try:
+                async with session.post(
+                    f"{ha_base}{path}",
+                    json=body_payload,
+                    headers=headers,
+                    timeout=ClientTimeout(total=20),
+                ) as resp:
+                    if resp.status == 401:
+                        last_err = XiaomiAuthError("Xiaomi OAuth token expired; please re-authenticate.")
+                        continue
+                    text = await resp.text()
+                    obj = json.loads(_strip_xiaomi_prefix(text)) if text else {}
+                    if isinstance(obj, dict):
+                        last_obj = obj
+                        if obj.get("code") in (2, 3, 9):
+                            last_err = XiaomiAuthError("Xiaomi OAuth token expired; please re-authenticate.")
+                            continue
+                        if obj.get("code") == 0 or "result" in obj:
+                            return obj
+            except Exception as err:
+                last_err = err
+                _LOGGER.debug("Xiaomi OAuth call failed on %s%s: %s", ha_base, path, err)
+        if last_obj:
+            return last_obj
+        if isinstance(last_err, XiaomiAuthError):
+            raise last_err
+        raise XiaomiAuthError(f"Could not reach Xiaomi OAuth API: {last_err}")
 
     url = f"{base}{path}"
     api_path = path if path.startswith("/app") else path
@@ -581,15 +612,22 @@ class XiaomiHomeCoordinator(ProviderCoordinator):
         return self._resolve_camera_stream_url(device_id, meta)
 
     async def _async_update_data(self) -> dict[str, DeviceRecord]:
-        res = await self._call(
-            "/home/device_list",
-            {"getVirtualModel": False, "getHuamiDevices": 0},
-        )
-        raw_list = (res.get("result") or {}).get("list") or []
-        if (not raw_list) and self._creds.get("access_token") and not self._creds.get("ssecurity"):
-            # Official Xiaomi OAuth v2 API uses paginated device_list_page
-            paged = await self._call("/home/device_list_page", {"limit": 200})
-            raw_list = (paged.get("result") or {}).get("list") or []
+        if self._creds.get("access_token") and not self._creds.get("ssecurity"):
+            # Official Xiaomi OAuth v2 API uses paginated device_list_page first
+            res = await self._call("/home/device_list_page", {"limit": 200})
+            raw_list = (res.get("result") or {}).get("list") or []
+            if not raw_list:
+                res2 = await self._call(
+                    "/home/device_list",
+                    {"getVirtualModel": False, "getHuamiDevices": 0},
+                )
+                raw_list = (res2.get("result") or {}).get("list") or []
+        else:
+            res = await self._call(
+                "/home/device_list",
+                {"getVirtualModel": False, "getHuamiDevices": 0},
+            )
+            raw_list = (res.get("result") or {}).get("list") or []
         if not isinstance(raw_list, list):
             raise UpdateFailed("Invalid device list returned by Xiaomi Cloud")
 

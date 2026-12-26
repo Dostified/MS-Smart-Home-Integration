@@ -34,6 +34,14 @@ OAUTH_PATH = "/api/ms_smart_home/xiaomi_oauth"
 XIAOMI_OAUTH_CLIENT_ID = "2882303761520251711"
 OFFICIAL_REDIRECT_BASE = "http://homeassistant.local:8123"
 _OAUTH_TOKEN_URL = "https://ha.api.io.mi.com/app/v2/ha/oauth/get_token"
+_OAUTH_REGION_MAP = {
+    "in": "i2",
+    "i2": "i2",
+    "sg": "sg",
+    "de": "de",
+    "us": "us",
+    "ru": "ru",
+}
 
 
 async def async_exchange_oauth_code(
@@ -49,22 +57,24 @@ async def async_exchange_oauth_code(
         "code": code.strip(),
     }
     session = async_get_clientsession(hass)
+    host_prefix = _OAUTH_REGION_MAP.get((region or "in").lower())
     region_host = (
-        f"https://{region}.ha.api.io.mi.com/app/v2/ha/oauth/get_token"
-        if region in ("in", "sg", "de", "us", "ru")
+        f"https://{host_prefix}.ha.api.io.mi.com/app/v2/ha/oauth/get_token"
+        if host_prefix
         else _OAUTH_TOKEN_URL
     )
+    req_headers = {
+        "content-type": "application/x-www-form-urlencoded",
+        "X-Client-BizId": "haapi",
+        "X-Client-AppId": XIAOMI_OAUTH_CLIENT_ID,
+    }
     last_err = "Could not exchange Xiaomi OAuth code for token."
     for url in dict.fromkeys([_OAUTH_TOKEN_URL, region_host]):
         try:
             async with session.get(
                 url,
                 params={"data": json.dumps(data)},
-                headers={
-                    "content-type": "application/x-www-form-urlencoded",
-                    "X-Client-BizId": "haapi",
-                    "X-Client-AppId": XIAOMI_OAUTH_CLIENT_ID,
-                },
+                headers=req_headers,
                 timeout=ClientTimeout(total=20),
             ) as resp:
                 body = await resp.json(content_type=None)
@@ -84,11 +94,7 @@ async def async_exchange_oauth_code(
                 async with session.get(
                     url,
                     params={"data": json.dumps(data_base)},
-                    headers={
-                    "content-type": "application/x-www-form-urlencoded",
-                    "X-Client-BizId": "haapi",
-                    "X-Client-AppId": XIAOMI_OAUTH_CLIENT_ID,
-                },
+                    headers=req_headers,
                     timeout=ClientTimeout(total=20),
                 ) as resp2:
                     body2 = await resp2.json(content_type=None)
@@ -102,7 +108,13 @@ async def async_exchange_oauth_code(
                         "region": region or "in",
                         "auth_type": "oauth",
                     }
-            last_err = str((body or {}).get("description") or (body or {}).get("message") or f"HTTP {resp.status}")
+                if isinstance(res2, dict) and res2.get("error_description"):
+                    last_err = f"{res2['error_description']} (code {res2.get('error')})"
+                    continue
+            if isinstance(result, dict) and result.get("error_description"):
+                last_err = f"{result['error_description']} (code {result.get('error')})"
+            else:
+                last_err = str((body or {}).get("description") or (body or {}).get("message") or f"HTTP {resp.status}")
         except Exception as exc:
             last_err = str(exc)
     raise RuntimeError(last_err)
@@ -151,11 +163,14 @@ async def _process_callback(hass: HomeAssistant, flow_id: str, request: web.Requ
             _LOGGER.warning("Could not resume Xiaomi OAuth flow %s: %s", flow_id, exc)
 
     hass.async_create_task(_resume())
+    active_base = str(session.get("active_base_url") or "").rstrip("/")
+    return_url = f"{active_base}/config/integrations/dashboard" if active_base else ""
     return web.Response(
         text=_html(
             "Xiaomi Connected!",
             "Sign-in complete! Returning to Home Assistant to load your devices…",
             auto_close=True,
+            return_url=return_url,
         ),
         content_type="text/html",
     )
@@ -232,8 +247,24 @@ class XiaomiOAuthCallbackView(HomeAssistantView):
         return await _process_callback(self._hass, flow_id, request)
 
 
-def _html(title: str, msg: str, auto_close: bool = False) -> str:
-    js = "<script>setTimeout(function(){window.close();}, 1200);</script>" if auto_close else ""
+def _html(title: str, msg: str, auto_close: bool = False, return_url: str = "") -> str:
+    btn = (
+        f"<p style='margin-top:20px'><a href='{return_url}' "
+        f"style='display:inline-block;background:#0284c7;color:#fff;text-decoration:none;"
+        f"padding:10px 18px;border-radius:10px;font-weight:600'>Return to Home Assistant</a></p>"
+        if return_url
+        else ""
+    )
+    if auto_close:
+        nav = f"else if('{return_url}'){{window.location.href='{return_url}';}}" if return_url else ""
+        js = (
+            "<script>setTimeout(function(){"
+            "if(window.opener){try{window.close();}catch(e){}}"
+            f"{nav}"
+            "}, 900);</script>"
+        )
+    else:
+        js = ""
     return (
         f"<!doctype html><html><head><meta charset='utf-8'>"
         f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
@@ -241,6 +272,6 @@ def _html(title: str, msg: str, auto_close: bool = False) -> str:
         f"<body style='font-family:system-ui;background:#0f172a;color:#f8fafc;display:flex;"
         f"align-items:center;justify-content:center;min-height:100vh;margin:0'>"
         f"<div style='background:#1e293b;border:1px solid #334155;border-radius:16px;padding:28px;"
-        f"max-width:420px;text-align:center'><h2>{title}</h2><p style='color:#cbd5e1'>{msg}</p></div>"
+        f"max-width:420px;text-align:center'><h2>{title}</h2><p style='color:#cbd5e1'>{msg}</p>{btn}</div>"
         f"{js}</body></html>"
     )
