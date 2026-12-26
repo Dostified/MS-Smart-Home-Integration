@@ -18,12 +18,12 @@
 - **Self-healing Multi-Home Mesh Sync** — Link 3, 4, 5+ Home Assistants directly with zero single point of failure
 - **Mobile & Desktop App Pairing** — Instant QR code scanning (contains both URL & pairing code inside one QR)
 - **Auto-share HomeKit Bridge & Dashboard Devices** — Automatically syncs devices carried by shared bridges and dashboards
-- **Amazon Alexa & Fire TV** — Browser sign-in, volume, mute, music search, Fire TV app launch, voice commands, announcements & Echo Drop-In
+- **Amazon Alexa & Fire TV** — 52-char 2FA Key or Cookie-Editor sign-in, volume, mute, music search, Fire TV app launch, voice commands, announcements & Echo Drop-In
 - **Smart Home Brands** — **V-Guard Smart 2.0**, **Qubo**, **Hikvision EZVIZ**, **CP Plus EZYKAM+**, **Tuya / Smart Life**, **TP-Link Tapo**, **Atomberg**, **EvolvIoT**, **Panasonic MirAIe**, **MS IP Cam**, and **Local RTSP / ONVIF**
 
 ## Release Notes / Changelog
 
-- **v1.9.12** — 3-way **Amazon Alexa & Fire TV** sign-in menu (**Cookie / Redirect URL** working with Passkey & 2FA on real `amazon.in`, **Email + Password + 52-char 2FA App Key**, and **Local LAN Proxy** with restored `alexapy` headers + full diagnostics); live device-fetch verification before saving
+- **v1.9.13** — Simplified **Amazon Alexa & Fire TV** sign-in to 2 reliable options (**Email + Password + 52-char 2FA Key** with full OAuth PKCE + TOTP + auto-renewing refresh token, and **Cookie-Editor JSON / Header / `/ap/maplanding` URL** verified directly against `alexa.<region>/api/bootstrap` & `devices-v2/device`); removed browser proxy option; fixed false *"Invalid credentials"* error banner so exact Amazon/cookie errors display clearly; added `reauth` support for expired entries
 - **v1.9.11** — Fixed premature `maplanding` detection on Amazon email step + LAN sign-in tip
 - **v1.9.10** — Forced IPv4, disabled HTTP/2, added connection retries & longer timeouts in `AlexaProxy`
 - **v1.9.9** — Fixed `code_expired` pairing race + exact active host detection in QR codes
