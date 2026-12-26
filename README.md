@@ -23,6 +23,7 @@
 
 ## Release Notes / Changelog
 
+- **v1.9.20** — Fixed **Xiaomi Official Browser Sign-In** `wrong URL` error by matching `XiaoMi/ha_xiaomi_home`'s exact whitelisted OAuth `redirect_uri` format (`http://homeassistant.local:8123/api/webhook/...`) using Home Assistant's native webhook registry
 - **v1.9.19** — Added **Xiaomi Home (Mi Home / MIoT-Spec-V2)** provider built from scratch (`xiaomi_home`): Email/Phone + Password or Token JSON sign-in, dynamic MIoT-Spec-V2 discovery across lights/fans/plugs/ACs/purifiers/sensors/cameras, RC4-signed Xiaomi Cloud API, and optional `go2rtc` / RTSP camera streaming
 - **v1.9.18** — **Root-cause fix** so the unified inline **Mic / Provider / Search / Send** buttons **actually appear inside every Alexa & Fire TV input box** on Home Assistant's Controls page (fixed silent `document.appendChild(style)` `HierarchyRequestError` crash + added `.config` / `._config` / `label` attribute detection while keeping all `v1.9.17` sensors & controls intact)
 - **v1.9.17** — Added full **Echo & Fire TV controls, sensors & configuration** matching official Alexa integrations: **Do Not Disturb**, **Repeat**, **Shuffle**, **Alarm & Notification Volume**, **Alarm Sound** picker, **Amazon Kids**, **Ascending Alarm**, **Restart** button, **Next Alarm**, **Next Reminder**, **Next Timer**, **Amazon Kids Status**, and **Firmware** info — alongside all unified inline input boxes
