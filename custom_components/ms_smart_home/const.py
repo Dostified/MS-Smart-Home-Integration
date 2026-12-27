@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 DOMAIN = "ms_smart_home"
-SW_VERSION = "1.9.24"
+SW_VERSION = "1.9.26"
 
 CONF_PROVIDER = "provider"
 
@@ -49,6 +49,7 @@ PLATFORMS: list[str] = [
     "light",
     "lock",
     "media_player",
+    "notify",
     "number",
     "select",
     "sensor",

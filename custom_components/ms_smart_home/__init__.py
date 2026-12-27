@@ -67,6 +67,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data[DOMAIN][f"{entry.entry_id}_options"] = dict(entry.options)
     _prune_disabled_devices(hass, entry, provider)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    if provider == "alexa":
+        alexa_announce.register_device_notify_services(hass, entry.entry_id, coordinator)
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     return True
 
@@ -98,6 +100,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if unload_ok:
         domain_data = hass.data.get(DOMAIN, {})
         domain_data.pop(f"{entry.entry_id}_options", None)
+        if str(entry.data.get(CONF_PROVIDER, "")) == "alexa":
+            from .providers import alexa_announce
+
+            alexa_announce.unregister_device_notify_services(hass, entry.entry_id)
         coordinator: ProviderCoordinator | None = domain_data.pop(
             entry.entry_id, None
         )
