@@ -23,6 +23,7 @@ _LOGGER = logging.getLogger(__name__)
 
 DATA_REGISTERED = "ms_smart_home_alexa_announce_registered"
 DATA_AUDIO_CLIPS = "ms_smart_home_alexa_audio_clips"
+DATA_NOTIFY_SERVICES = "ms_smart_home_alexa_notify_services"
 CARD_JS_URL = f"/api/ms_smart_home/alexa_card.js?v={SW_VERSION}"
 CARD_JS_FILE = pathlib.Path(__file__).resolve().parent.parent / "frontend" / "alexa_announce_card.js"
 _AUDIO_TTL_SECONDS = 300
@@ -339,3 +340,71 @@ def async_register(hass: HomeAssistant) -> None:
         add_extra_js_url(hass, CARD_JS_URL)
     except Exception as err:
         _LOGGER.debug("Could not add extra JS URL for Alexa announce card: %s", err)
+
+
+def register_device_notify_services(hass: HomeAssistant, entry_id: str, coordinator: Any) -> None:
+    """Register notify.ms_smart_home_<device> and notify.ms_smart_home_all services."""
+    from homeassistant.util import slugify
+
+    registry: dict[str, list[str]] = hass.data.setdefault(DATA_NOTIFY_SERVICES, {})
+    unregister_device_notify_services(hass, entry_id)
+
+    registered: list[str] = []
+    devices: dict[str, Any] = getattr(coordinator, "devices", {}) or {}
+    device_ids = list(devices.keys())
+
+    for dev_id, dev in devices.items():
+        dev_name = str(getattr(dev, "name", "") or dev_id)
+        svc_name = f"ms_smart_home_{slugify(dev_name) or slugify(dev_id)}"
+        if svc_name in registered:
+            svc_name = f"ms_smart_home_{slugify(dev_name)}_{slugify(dev_id[-6:])}"
+
+        async def _send_one(call: Any, _did: str = dev_id, _coord: Any = coordinator) -> None:
+            msg = str(call.data.get("message") or "").strip()
+            if not msg:
+                return
+            title = str(call.data.get("title") or "MS Smart Home").strip() or "MS Smart Home"
+            extra = call.data.get("data") if isinstance(call.data.get("data"), dict) else {}
+            await _coord.async_send_command(
+                _did,
+                "notify",
+                {"message": msg, "title": title, "data": extra},
+            )
+
+        hass.services.async_register("notify", svc_name, _send_one)
+        registered.append(svc_name)
+
+    if device_ids:
+        all_svc = "ms_smart_home_all"
+
+        async def _send_all(call: Any, _dids: list[str] = device_ids, _coord: Any = coordinator) -> None:
+            msg = str(call.data.get("message") or "").strip()
+            if not msg:
+                return
+            title = str(call.data.get("title") or "MS Smart Home").strip() or "MS Smart Home"
+            extra = call.data.get("data") if isinstance(call.data.get("data"), dict) else {}
+            for _did in _dids:
+                try:
+                    await _coord.async_send_command(
+                        _did,
+                        "notify",
+                        {"message": msg, "title": title, "data": extra},
+                    )
+                except Exception as err:
+                    _LOGGER.warning("notify.%s failed on %s: %s", all_svc, _did, err)
+
+        if not hass.services.has_service("notify", all_svc):
+            hass.services.async_register("notify", all_svc, _send_all)
+            registered.append(all_svc)
+
+    registry[entry_id] = registered
+    if registered:
+        _LOGGER.info("Registered Alexa notify services: %s", [f"notify.{s}" for s in registered])
+
+
+def unregister_device_notify_services(hass: HomeAssistant, entry_id: str) -> None:
+    """Remove notify.ms_smart_home_* services owned by this config entry."""
+    registry: dict[str, list[str]] = hass.data.setdefault(DATA_NOTIFY_SERVICES, {})
+    for svc_name in registry.pop(entry_id, []):
+        if hass.services.has_service("notify", svc_name):
+            hass.services.async_remove("notify", svc_name)

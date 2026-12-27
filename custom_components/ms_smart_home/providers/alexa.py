@@ -1777,6 +1777,12 @@ class AlexaCoordinator(ProviderCoordinator):
                     value=self._last_text.get((serial, "announce"), ""),
                     icon="mdi:bullhorn",
                 ),
+                "notify": ControlSpec(
+                    key="notify",
+                    name="Notify",
+                    platform="notify",
+                    icon="mdi:bell-ring-outline",
+                ),
             }
             if fire_tv:
                 controls["launch_app"] = ControlSpec(
@@ -1999,6 +2005,26 @@ class AlexaCoordinator(ProviderCoordinator):
                     ok, status, detail = await self._send_announcement(device_id, msg)
                     if not ok and status != 429:
                         ok, status, detail = await self._send_speak(device_id, msg)
+            elif key == "notify":
+                if isinstance(value, dict):
+                    msg = str(value.get("message") or "").strip()
+                    title = str(value.get("title") or "MS Smart Home").strip() or "MS Smart Home"
+                    extra = value.get("data") if isinstance(value.get("data"), dict) else {}
+                    ntype = str(extra.get("type") or value.get("type") or "announce").strip().lower()
+                else:
+                    msg = str(value or "").strip()
+                    title = "MS Smart Home"
+                    ntype = "announce"
+                if msg:
+                    self._last_text[(device_id, "announce")] = msg
+                    if ntype == "tts":
+                        ok, status, detail = await self._send_speak(device_id, msg)
+                    elif ntype in ("voice_command", "command"):
+                        ok, status, detail = await self._send_text_command(device_id, msg)
+                    else:
+                        ok, status, detail = await self._send_announcement(device_id, msg, title=title)
+                        if not ok and status != 429:
+                            ok, status, detail = await self._send_speak(device_id, msg)
             elif key == "tts":
                 msg = str(value or "").strip()
                 if msg:
