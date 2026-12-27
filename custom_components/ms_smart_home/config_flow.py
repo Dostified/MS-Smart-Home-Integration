@@ -1437,11 +1437,12 @@ class MsSmartHomeConfigFlow(SyncSetupSteps, config_entries.ConfigFlow, domain=DO
             self._pending["xiaomi_oauth_url"] = auth_url
             self._pending["xiaomi_redirect_uri"] = str(sess.get("redirect_uri") or "http://homeassistant.local:8123")
             self._pending["xiaomi_oauth_device_id"] = str(sess.get("device_id") or get_xiaomi_ha_device_id(self.hass, region))
-            # If accessed directly via homeassistant.local:8123, Xiaomi's redirect hits our webhook automatically.
-            # On custom domains (e.g. https://redmi.dostified.com on Termux), show the unified link + paste step so the dialog never gets stuck on a spinner!
-            if "homeassistant.local:8123" in base_url.lower():
-                return await self.async_step_xiaomi_browser()
-            return await self.async_step_xiaomi_browser_auth()
+            self._pending.pop("xiaomi_oauth_auth_data", None)
+            self._pending.pop("xiaomi_oauth_error", None)
+            self._xiaomi_oauth_task = None
+            # Exact official XiaoMi/ha_xiaomi_home flow: keep dialog open on async_show_progress
+            # while Xiaomi opens in a new tab and returns via http://homeassistant.local:8123/api/webhook/<id>.
+            return await self.async_step_xiaomi_browser()
         return self.async_show_form(
             step_id="xiaomi_browser_start",
             data_schema=vol.Schema({
@@ -1516,23 +1517,76 @@ class MsSmartHomeConfigFlow(SyncSetupSteps, config_entries.ConfigFlow, domain=DO
             errors=errors,
         )
 
+    async def _await_xiaomi_oauth_async(self) -> None:
+        """Background task matching official XiaoMi/ha_xiaomi_home: wait for webhook code, then exchange token."""
+        sess = get_oauth_session(self.hass, self.flow_id)
+        if not sess:
+            raise RuntimeError("Xiaomi sign-in session expired. Please try again.")
+        fut = sess.get("fut_oauth_code")
+        if fut is None:
+            raise RuntimeError("Xiaomi sign-in listener missing. Please try again.")
+        code = await fut
+        if not code:
+            raise RuntimeError("Xiaomi did not return an authorization code.")
+        region = str(self._pending.get("xiaomi_region") or sess.get("region") or "in").lower()
+        redirect_uri = str(sess.get("redirect_uri") or self._pending.get("xiaomi_redirect_uri") or "http://homeassistant.local:8123")
+        oauth_dev_id = str(sess.get("device_id") or self._pending.get("xiaomi_oauth_device_id") or get_xiaomi_ha_device_id(self.hass, region))
+        auth_data = await async_exchange_oauth_code(
+            self.hass,
+            code=str(code).strip(),
+            redirect_uri=redirect_uri,
+            region=region,
+            oauth_device_id=oauth_dev_id,
+        )
+        self._pending["xiaomi_oauth_auth_data"] = auth_data
+
     async def async_step_xiaomi_browser(self, user_input: dict[str, Any] | None = None):
+        """Show progress spinner with clickable official Xiaomi login link (exact official pattern)."""
         auth_url = str(self._pending.get("xiaomi_oauth_url") or "")
-        if user_input is None:
-            return self.async_external_step(step_id="xiaomi_browser", url=auth_url)
-        return self.async_external_step_done(next_step_id="xiaomi_browser_done")
+        task = getattr(self, "_xiaomi_oauth_task", None)
+        if task is None:
+            task = self.hass.async_create_task(self._await_xiaomi_oauth_async())
+            self._xiaomi_oauth_task = task
+        if task.done():
+            self._xiaomi_oauth_task = None
+            err = task.exception()
+            if err is not None:
+                _LOGGER.warning("Xiaomi OAuth progress task failed: %s", err)
+                self._pending["xiaomi_oauth_error"] = str(err)
+                pop_oauth_session(self.hass, self.flow_id)
+            return self.async_show_progress_done(next_step_id="xiaomi_browser_done")
+        return self.async_show_progress(
+            step_id="xiaomi_browser",
+            progress_action="xiaomi_oauth",
+            description_placeholders={
+                "link_left": f'<a href="{auth_url}" target="_blank" rel="noopener noreferrer">',
+                "link_right": "</a>",
+            },
+            progress_task=task,
+        )
 
     async def async_step_xiaomi_browser_done(self, user_input: dict[str, Any] | None = None):
         sess = pop_oauth_session(self.hass, self.flow_id)
-        region = str(self._pending.get("xiaomi_region") or (sess or {}).get("region") or "in").lower()
         go2rtc_url = str(self._pending.get("xiaomi_go2rtc") or "").strip()
-        redirect_uri = str((sess or {}).get("redirect_uri") or "http://homeassistant.local:8123")
+        auth_data = self._pending.pop("xiaomi_oauth_auth_data", None)
+        oauth_err = str(self._pending.pop("xiaomi_oauth_error", "") or "")
+
+        if auth_data:
+            if self._reauth_entry is None:
+                await self.async_set_unique_id(f"{PROVIDER_XIAOMI}_{auth_data['user_id']}_{auth_data['region']}")
+                self._abort_if_unique_id_configured()
+            return self._finish_xiaomi_entry(auth_data, go2rtc_url=go2rtc_url)
+
+        region = str(self._pending.get("xiaomi_region") or (sess or {}).get("region") or "in").lower()
+        redirect_uri = str((sess or {}).get("redirect_uri") or self._pending.get("xiaomi_redirect_uri") or "http://homeassistant.local:8123")
         oauth_dev_id = str((sess or {}).get("device_id") or self._pending.get("xiaomi_oauth_device_id") or get_xiaomi_ha_device_id(self.hass, region))
         self._pending["xiaomi_redirect_uri"] = redirect_uri
         self._pending["xiaomi_oauth_device_id"] = oauth_dev_id
         code = str((sess or {}).get("code") or "").strip()
-        if not sess or not sess.get("done") or not code:
-            return await self.async_step_xiaomi_browser_paste()
+        if not code:
+            return await self.async_step_xiaomi_browser_paste(
+                error_detail=oauth_err or "Browser sign-in did not complete automatically. Paste the redirected URL or use Scan QR Code."
+            )
         try:
             auth_data = await async_exchange_oauth_code(
                 self.hass,
