@@ -243,7 +243,7 @@
       },
       "xiaomi_browser_start": {
         "title": "Xiaomi Official Browser Sign-In",
-        "description": "Select your Xiaomi server region and click **Submit** to open the official Xiaomi sign-in page.\n\n*Tip:* Xiaomi's servers only allow `http://homeassistant.local:8123` as the redirect address. If you open Home Assistant from a custom domain (like `redmi.dostified.com`), either use **Scan QR Code** instead (instant, no redirect), or copy the redirected URL and paste it in **Finish Browser Sign-In (Paste Redirect URL)**.",
+        "description": "Select your Xiaomi server region and click **Submit** to open the official Xiaomi sign-in link.\n\nJust like the official Xiaomi Home integration, Xiaomi redirects back to `http://homeassistant.local:8123/api/webhook/...` automatically while this dialog waits for confirmation.",
         "data": {
           "region": "Xiaomi Region / Server",
           "go2rtc_url": "Optional go2rtc RTSP Base URL (for cameras)"
@@ -251,7 +251,7 @@
       },
       "xiaomi_browser": {
         "title": "Sign in to Xiaomi",
-        "description": "Complete sign-in on the official Xiaomi page. You will be returned to Home Assistant automatically."
+        "description": "Click the link below to open the official Xiaomi login page in a new tab. Once you sign in, this dialog will finish automatically."
       },
       "xiaomi_browser_auth": {
         "title": "Xiaomi Official Browser Sign-In",
@@ -383,6 +383,9 @@
           "auto_share_dashboard_devices": "Auto-share dashboard devices"
         }
       }
+    },
+    "progress": {
+      "xiaomi_oauth": "Click {link_left}here to sign in to Xiaomi{link_right} in a new tab. Once sign-in succeeds, this dialog completes automatically and loads your devices."
     },
     "error": {
       "cannot_connect": "Could not connect. Verify the device/service is reachable and try again.",
