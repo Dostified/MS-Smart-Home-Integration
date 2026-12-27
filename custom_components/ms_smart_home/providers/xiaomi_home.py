@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 from datetime import timedelta
+import gzip
 import hashlib
 import json
 import logging
@@ -48,10 +49,12 @@ XIAOMI_REGIONS: dict[str, str] = {
 _REGION_HOSTS: dict[str, str] = {
     "cn": "https://api.io.mi.com/app",
     "in": "https://in.api.io.mi.com/app",
+    "i2": "https://i2.api.io.mi.com/app",
     "sg": "https://sg.api.io.mi.com/app",
     "de": "https://de.api.io.mi.com/app",
     "us": "https://us.api.io.mi.com/app",
     "ru": "https://ru.api.io.mi.com/app",
+    "tw": "https://tw.api.io.mi.com/app",
 }
 
 # Verified Xiaomi Home Assistant OAuth v2 hosts (note: India uses "i2", NOT "in" — in.ha.api.io.mi.com does not exist in DNS!)
@@ -477,6 +480,7 @@ async def async_xiaomi_api_call(
     headers = {
         "User-Agent": _USER_AGENT,
         "Content-Type": "application/x-www-form-urlencoded",
+        "Accept-Encoding": "identity",
         "x-xiaomi-protocal-flag-cli": "PROTOCAL-HTTP2",
         "MIOT-ENCRYPT-ALGORITHM": "ENCRYPT-RC4",
     }
@@ -484,7 +488,7 @@ async def async_xiaomi_api_call(
         "userId": user_id,
         "serviceToken": service_token,
         "yetAnotherServiceToken": service_token,
-        "locale": "en_IN" if region == "in" else "en_US",
+        "locale": "en_IN" if region in ("in", "i2") else "en_US",
         "channel": "MI_APP_STORE",
         "deviceId": device_id,
     }
@@ -498,12 +502,14 @@ async def async_xiaomi_api_call(
     ) as resp:
         if resp.status == 401:
             raise XiaomiAuthError("Xiaomi session expired; please re-authenticate.")
-        text = await resp.text()
+        text = (await resp.text()).strip()
         if not text:
             return {}
         try:
-            dec = _rc4_crypt(base64.b64decode(signed_nonce), base64.b64decode(text)).decode("utf-8")
-            obj = json.loads(dec)
+            raw_dec = _rc4_crypt(base64.b64decode(signed_nonce), base64.b64decode(text))
+            if len(raw_dec) >= 2 and raw_dec[0] == 0x1F and raw_dec[1] == 0x8B:
+                raw_dec = gzip.decompress(raw_dec)
+            obj = json.loads(raw_dec.decode("utf-8"))
         except Exception:
             obj = json.loads(_strip_xiaomi_prefix(text))
         if isinstance(obj, dict) and obj.get("code") in (2, 3):
@@ -533,6 +539,8 @@ class XiaomiHomeCoordinator(ProviderCoordinator):
         self._go2rtc_base = str(entry.options.get("go2rtc_url") or entry.data.get("go2rtc_url") or "").strip().rstrip("/")
         self._camera_urls: dict[str, str] = dict(entry.options.get("camera_urls") or {})
         self._spec_cache: dict[str, list[dict[str, Any]]] = {}
+        self._model_urn_map: dict[str, str] = {}
+        self._did_region: dict[str, str] = {}
         self._devices_meta: dict[str, dict[str, Any]] = {}
         self._prop_map: dict[tuple[str, str], tuple[int, int, str]] = {}  # (did, control_key) -> (siid, piid, format)
         self._prop_values: dict[str, dict[str, Any]] = {}
@@ -570,13 +578,38 @@ class XiaomiHomeCoordinator(ProviderCoordinator):
             _LOGGER.warning("Xiaomi auto re-login failed: %s", err)
             return False
 
-    async def _call(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+    async def _call(self, path: str, payload: dict[str, Any], region_override: str | None = None) -> dict[str, Any]:
+        creds = {**self._creds, "region": region_override} if region_override else self._creds
         try:
-            return await async_xiaomi_api_call(self.hass, self._creds, path, payload)
+            return await async_xiaomi_api_call(self.hass, creds, path, payload)
         except XiaomiAuthError:
             if await self._relogin_if_needed():
-                return await async_xiaomi_api_call(self.hass, self._creds, path, payload)
+                creds2 = {**self._creds, "region": region_override} if region_override else self._creds
+                return await async_xiaomi_api_call(self.hass, creds2, path, payload)
             raise ConfigEntryAuthFailed("Xiaomi Home session expired; please re-authenticate.")
+
+    async def _resolve_spec_type(self, model: str, raw_spec_type: str) -> str:
+        if raw_spec_type:
+            return raw_spec_type
+        if not model:
+            return ""
+        if not self._model_urn_map:
+            session = async_get_clientsession(self.hass)
+            try:
+                async with session.get(
+                    f"{_MIOT_SPEC_BASE}/instances?status=all",
+                    timeout=ClientTimeout(total=20),
+                ) as resp:
+                    if resp.status == 200:
+                        data = await resp.json(content_type=None)
+                        for item in data.get("instances") or []:
+                            m = str(item.get("model") or "").strip()
+                            t = str(item.get("type") or "").strip()
+                            if m and t:
+                                self._model_urn_map[m] = t
+            except Exception as err:
+                _LOGGER.debug("MIoT instances catalog lookup skipped: %s", err)
+        return self._model_urn_map.get(model, "")
 
     async def _fetch_miot_controls(self, spec_type: str) -> list[dict[str, Any]]:
         """Fetch and simplify MIoT-Spec-V2 services/properties for a device model URN."""
@@ -690,15 +723,83 @@ class XiaomiHomeCoordinator(ProviderCoordinator):
                     break
         return list(collected.values())
 
+    async def _fetch_rc4_device_list(self) -> list[dict[str, Any]]:
+        """Discover devices across Xiaomi regional clusters (e.g. India ``i2`` + ``in`` + ``sg``) and Mi Home v2 homes."""
+        base_reg = (self._creds.get("region") or "in").lower()
+        primary = ["i2", "in", "sg"] if base_reg in ("in", "i2") else list(dict.fromkeys([base_reg, "i2", "in", "sg"]))
+        collected: dict[str, dict[str, Any]] = {}
+
+        async def _scan_server(srv: str) -> None:
+            try:
+                res = await self._call(
+                    "/home/device_list",
+                    {
+                        "getVirtualModel": True,
+                        "getHuamiDevices": 1,
+                        "get_split_device": True,
+                        "support_smart_home": True,
+                    },
+                    region_override=srv,
+                )
+                for item in (res.get("result") or {}).get("list") or []:
+                    if isinstance(item, dict) and item.get("did") and not str(item["did"]).startswith("blt."):
+                        did = str(item["did"])
+                        if did not in collected:
+                            collected[did] = item
+                            self._did_region[did] = srv
+            except Exception as err:
+                _LOGGER.debug("Xiaomi /home/device_list on %s skipped: %s", srv, err)
+
+            try:
+                h_res = await self._call(
+                    "/v2/homeroom/gethome",
+                    {"fg": True, "fetch_share": True, "fetch_share_dev": True, "limit": 300, "app_ver": 7},
+                    region_override=srv,
+                )
+                h_obj = h_res.get("result") or {}
+                for h_key in ("homelist", "share_home_list"):
+                    for home in h_obj.get(h_key) or []:
+                        if not isinstance(home, dict):
+                            continue
+                        hid = int(str(home.get("id") or "0") or 0)
+                        uid = int(str(home.get("uid") or self._creds.get("user_id") or "0") or 0)
+                        if hid <= 0:
+                            continue
+                        hd_res = await self._call(
+                            "/v2/home/home_device_list",
+                            {
+                                "home_owner": uid,
+                                "home_id": hid,
+                                "limit": 200,
+                                "get_split_device": True,
+                                "support_smart_home": True,
+                            },
+                            region_override=srv,
+                        )
+                        for item in (hd_res.get("result") or {}).get("device_info") or []:
+                            if isinstance(item, dict) and item.get("did") and not str(item["did"]).startswith("blt."):
+                                did = str(item["did"])
+                                if did not in collected:
+                                    collected[did] = item
+                                    self._did_region[did] = srv
+            except Exception as err:
+                _LOGGER.debug("Xiaomi /v2/homeroom/gethome on %s skipped: %s", srv, err)
+
+        for srv in primary:
+            await _scan_server(srv)
+        if not collected:
+            for srv in _REGION_HOSTS:
+                if srv not in primary:
+                    await _scan_server(srv)
+                    if collected:
+                        break
+        return list(collected.values())
+
     async def _async_update_data(self) -> dict[str, DeviceRecord]:
         if self._creds.get("access_token") and not self._creds.get("ssecurity"):
             raw_list = await self._fetch_oauth_device_list()
         else:
-            res = await self._call(
-                "/home/device_list",
-                {"getVirtualModel": False, "getHuamiDevices": 0},
-            )
-            raw_list = (res.get("result") or {}).get("list") or []
+            raw_list = await self._fetch_rc4_device_list()
         if not isinstance(raw_list, list):
             raise UpdateFailed("Invalid device list returned by Xiaomi Cloud")
 
@@ -714,7 +815,7 @@ class XiaomiHomeCoordinator(ProviderCoordinator):
             name = str(dev.get("name") or did).strip()
             model = str(dev.get("model") or "xiaomi.device").strip()
             online = bool(dev.get("isOnline", True))
-            spec_type = str(dev.get("spec_type") or "")
+            spec_type = await self._resolve_spec_type(model, str(dev.get("spec_type") or ""))
             localip = str(dev.get("localip") or "")
             self._devices_meta[did] = {
                 "did": did,
@@ -817,23 +918,28 @@ class XiaomiHomeCoordinator(ProviderCoordinator):
                 extra_attributes={"did": did, "local_ip": localip, "region": self._creds["region"]},
             )
 
-        # Batch fetch live property states (chunks of 120 per Xiaomi API limits)
+        # Batch fetch live property states grouped by regional server (chunks of 120 per Xiaomi API limits)
         if poll_params:
-            for i in range(0, len(poll_params), 120):
-                chunk = poll_params[i : i + 120]
-                try:
-                    pres = await self._call("/miotspec/prop/get", {"params": chunk})
-                    for item in pres.get("result") or []:
-                        if item.get("code") == 0 and "value" in item:
-                            did = str(item.get("did") or "")
-                            ckey = f"s{item.get('siid')}p{item.get('piid')}"
-                            val = item.get("value")
-                            self._prop_values.setdefault(did, {})[ckey] = val
-                            rec = records.get(did)
-                            if rec and ckey in rec.controls:
-                                rec.controls[ckey].value = val
-                except Exception as err:
-                    _LOGGER.debug("Xiaomi property poll skipped: %s", err)
+            by_srv: dict[str | None, list[dict[str, Any]]] = {}
+            for p_item in poll_params:
+                srv = self._did_region.get(str(p_item.get("did") or ""))
+                by_srv.setdefault(srv, []).append(p_item)
+            for srv, srv_params in by_srv.items():
+                for i in range(0, len(srv_params), 120):
+                    chunk = srv_params[i : i + 120]
+                    try:
+                        pres = await self._call("/miotspec/prop/get", {"params": chunk}, region_override=srv)
+                        for item in pres.get("result") or []:
+                            if item.get("code") == 0 and "value" in item:
+                                did = str(item.get("did") or "")
+                                ckey = f"s{item.get('siid')}p{item.get('piid')}"
+                                val = item.get("value")
+                                self._prop_values.setdefault(did, {})[ckey] = val
+                                rec = records.get(did)
+                                if rec and ckey in rec.controls:
+                                    rec.controls[ckey].value = val
+                    except Exception as err:
+                        _LOGGER.debug("Xiaomi property poll skipped on %s: %s", srv, err)
 
         return records
 
@@ -859,6 +965,7 @@ class XiaomiHomeCoordinator(ProviderCoordinator):
             res = await self._call(
                 "/miotspec/prop/set",
                 {"params": [{"did": device_id, "siid": siid, "piid": piid, "value": out_val}]},
+                region_override=self._did_region.get(device_id),
             )
             results = res.get("result") or []
             ok = bool(results) and results[0].get("code") == 0

@@ -14,6 +14,7 @@ Key contract details verified against ``XiaoMi/ha_xiaomi_home`` (``miot_cloud.py
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -22,6 +23,7 @@ from typing import Any
 from urllib.parse import urlencode
 
 from aiohttp import ClientTimeout, web
+from aiohttp.hdrs import METH_GET
 from homeassistant.components import webhook as ha_webhook
 from homeassistant.components.http import HomeAssistantView
 from homeassistant.core import HomeAssistant
@@ -209,38 +211,49 @@ async def _process_callback(hass: HomeAssistant, flow_id: str, request: web.Requ
         return web.Response(
             text=_html(
                 "Session Expired",
-                "This Xiaomi sign-in link has expired. Return to Home Assistant and try again.",
+                "This Xiaomi sign-in link has expired. Close this tab, return to Home Assistant, and try again.",
             ),
             content_type="text/html",
             status=404,
         )
     code = str(request.query.get("code") or "").strip()
+    recv_state = str(request.query.get("state") or "").strip()
+    expected_state = str(session.get("state") or "").strip()
     err = str(request.query.get("error_description") or request.query.get("error") or "").strip()
     if not code:
         session["error"] = err or "Xiaomi did not return an authorization code."
+        fut: asyncio.Future[str] | None = session.get("fut_oauth_code")
+        if fut is not None and not fut.done():
+            fut.set_exception(RuntimeError(session["error"]))
         return web.Response(
             text=_html("Sign-In Not Completed", session["error"]),
             content_type="text/html",
             status=400,
         )
+    if expected_state and recv_state and recv_state != expected_state:
+        msg = "Invalid OAuth state received from Xiaomi. Close this tab and try again."
+        session["error"] = msg
+        fut_err: asyncio.Future[str] | None = session.get("fut_oauth_code")
+        if fut_err is not None and not fut_err.done():
+            fut_err.set_exception(RuntimeError(msg))
+        return web.Response(
+            text=_html("Sign-In Failed", msg),
+            content_type="text/html",
+            status=400,
+        )
     session["code"] = code
     session["done"] = True
+    _LOGGER.info("Xiaomi OAuth webhook received authorization code for flow %s", flow_id)
 
-    async def _resume() -> None:
-        try:
-            await hass.config_entries.flow.async_configure(flow_id, {"redirect_url": str(request.url)})
-        except Exception as exc:
-            _LOGGER.debug("Xiaomi OAuth auto-resume note (%s): %s", flow_id, exc)
+    # Exact official XiaoMi/ha_xiaomi_home pattern: resolve the Future awaited by async_show_progress.
+    fut_ok: asyncio.Future[str] | None = session.get("fut_oauth_code")
+    if fut_ok is not None and not fut_ok.done():
+        fut_ok.set_result(code)
 
-    hass.async_create_task(_resume())
-    active_base = str(session.get("active_base_url") or "").rstrip("/")
-    return_url = f"{active_base}/config/integrations/dashboard" if active_base else ""
     return web.Response(
         text=_html(
-            "Xiaomi Connected!",
-            "Sign-in complete! Returning to Home Assistant to load your devices…",
-            auto_close=True,
-            return_url=return_url,
+            "Xiaomi Sign-In Successful!",
+            "You can close this tab now and return to Home Assistant — setup will finish automatically.",
         ),
         content_type="text/html",
     )
@@ -252,12 +265,15 @@ def register_oauth_session(
     region: str,
     base_url: str = "",
 ) -> str:
-    """Register an official-format webhook and return the exact Xiaomi OAuth2 authorize URL."""
+    """Register an official-format webhook + Future and return the Xiaomi OAuth2 authorize URL."""
     _ensure_fallback_view(hass)
+    pop_oauth_session(hass, flow_id)
     reg = (region or "in").strip().lower()
     dev_id = get_xiaomi_ha_device_id(hass, reg)
-    state = hashlib.sha1(f"d={dev_id}.{flow_id}".encode("utf-8")).hexdigest()
-    webhook_id = f"ms_smart_home_xiaomi_{secrets.token_hex(8)}"
+    # Match official XiaoMi/ha_xiaomi_home state format
+    state = hashlib.sha1(f"d={dev_id}".encode("utf-8")).hexdigest()
+    webhook_id = str(secrets.randbits(64))
+    webhook_path = ha_webhook.async_generate_path(webhook_id=webhook_id)
     try:
         ha_webhook.async_register(
             hass,
@@ -265,13 +281,15 @@ def register_oauth_session(
             "MS Smart Home Xiaomi OAuth",
             webhook_id,
             _make_webhook_handler(hass, flow_id),
-            allowed_methods=("GET",),
+            allowed_methods=(METH_GET,),
         )
+        _LOGGER.info("Registered Xiaomi OAuth webhook %s for flow %s", webhook_path, flow_id)
     except Exception as exc:
         _LOGGER.warning("Could not register Xiaomi OAuth webhook %s: %s", webhook_id, exc)
 
     # Exact redirect_uri pattern whitelisted by Xiaomi for client_id 2882303761520251711
-    redirect_uri = f"{OFFICIAL_REDIRECT_BASE}/api/webhook/{webhook_id}"
+    redirect_uri = f"{OFFICIAL_REDIRECT_BASE}{webhook_path}"
+    fut: asyncio.Future[str] = asyncio.get_running_loop().create_future()
 
     sessions = hass.data.setdefault(DATA_OAUTH_SESSIONS, {})
     sessions[flow_id] = {
@@ -282,6 +300,7 @@ def register_oauth_session(
         "webhook_id": webhook_id,
         "redirect_uri": redirect_uri,
         "active_base_url": base_url.rstrip("/") if base_url else "",
+        "fut_oauth_code": fut,
         "done": False,
         "code": "",
         "error": "",
@@ -306,11 +325,15 @@ def get_oauth_session(hass: HomeAssistant, flow_id: str) -> dict[str, Any] | Non
 
 def pop_oauth_session(hass: HomeAssistant, flow_id: str) -> dict[str, Any] | None:
     session = hass.data.get(DATA_OAUTH_SESSIONS, {}).pop(flow_id, None)
-    if session and session.get("webhook_id"):
-        try:
-            ha_webhook.async_unregister(hass, str(session["webhook_id"]))
-        except Exception:
-            pass
+    if session:
+        fut: asyncio.Future[str] | None = session.get("fut_oauth_code")
+        if fut is not None and not fut.done():
+            fut.cancel()
+        if session.get("webhook_id"):
+            try:
+                ha_webhook.async_unregister(hass, str(session["webhook_id"]))
+            except Exception:
+                pass
     return session
 
 
