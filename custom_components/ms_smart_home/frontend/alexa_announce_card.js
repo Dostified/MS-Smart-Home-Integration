@@ -12,7 +12,7 @@
  *    Volume, Alarms, Reminders, Timers, Amazon Kids, Restart, Temperature, Drop-In Call, Player).
  */
 (() => {
-  const VERSION = "1.9.18";
+  const VERSION = "1.9.27";
   if (window.__msAlexaUnifiedVersion === VERSION) return;
   window.__msAlexaUnifiedVersion = VERSION;
 
@@ -34,9 +34,16 @@
       font-family: var(--paper-font-body1_-_font-family, system-ui, sans-serif);
     }
     .ms-ax-lead {
-      width: 24px; height: 48px; display: flex; align-items: center; justify-content: center;
-      color: var(--state-icon-color, var(--paper-item-icon-color, #44739e)); flex: 0 0 24px;
+      width: 32px; height: 48px; display: flex; align-items: center; justify-content: center;
+      color: var(--state-icon-color, var(--paper-item-icon-color, #44739e)); flex: 0 0 32px;
+      cursor: pointer; border-radius: 8px; transition: background 0.15s ease, color 0.15s ease;
     }
+    .ms-ax-lead:hover {
+      background: rgba(3,169,244,0.14);
+      color: var(--primary-color, #03a9f4);
+    }
+    .ms-ax-label.clickable { cursor: pointer; }
+    .ms-ax-label.clickable:hover { color: var(--primary-color, #03a9f4); text-decoration: underline; }
     .ms-ax-lead svg { width: 22px; height: 22px; fill: currentColor; }
     .ms-ax-col { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
     .ms-ax-box {
@@ -333,7 +340,19 @@
     return { startClip, startStt, stop, clearAudio, getMode: () => activeMode };
   }
 
-  function buildUnifiedRow({ field, initialValue = "", getDevice }) {
+  function openMoreInfo(sourceEl, entityId) {
+    if (!entityId) return;
+    const ev = new CustomEvent("hass-more-info", {
+      detail: { entityId },
+      bubbles: true,
+      composed: true,
+    });
+    const ha = document.querySelector("home-assistant");
+    const target = (ha && ha.shadowRoot && ha.shadowRoot.querySelector("home-assistant-main")) || ha || sourceEl || document.body;
+    target.dispatchEvent(ev);
+  }
+
+  function buildUnifiedRow({ field, initialValue = "", entityId = "", getDevice }) {
     const meta = META[field];
     const row = document.createElement("div");
     row.className = "ms-ax-row";
@@ -342,6 +361,23 @@
     const lead = document.createElement("div");
     lead.className = "ms-ax-lead";
     lead.innerHTML = ICONS[field] || ICONS.announce;
+    const openEntity = async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      let eid = entityId;
+      if (!eid) {
+        const dev = await getDevice();
+        const hass = getHass();
+        if (dev && hass && hass.states) {
+          const slug = String(dev.name || "").toLowerCase().replace(/[^a-z0-9]+/g, "_");
+          const kw = field === "announce" ? "announcement" : field;
+          eid = Object.keys(hass.states).find((k) => k.startsWith("text.") && k.includes(slug) && k.includes(kw)) || "";
+        }
+      }
+      if (eid) openMoreInfo(row, eid);
+    };
+    lead.title = entityId ? `Open ${entityId} (view / copy Entity ID)` : "Open entity details (view / copy Entity ID)";
+    lead.addEventListener("click", openEntity);
 
     const col = document.createElement("div");
     col.className = "ms-ax-col";
@@ -353,8 +389,10 @@
     fieldWrap.className = "ms-ax-field";
 
     const label = document.createElement("div");
-    label.className = "ms-ax-label";
+    label.className = "ms-ax-label clickable";
     label.textContent = meta.label;
+    label.title = lead.title;
+    label.addEventListener("click", openEntity);
 
     const input = document.createElement("input");
     input.type = "text";
@@ -659,6 +697,7 @@
           const unified = buildUnifiedRow({
             field,
             initialValue: hints.stateObj ? hints.stateObj.state : "",
+            entityId: hints.entityId,
             getDevice: async () => {
               const { devices } = await loadMeta(true);
               if (!devices.length) return null;
